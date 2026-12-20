@@ -1434,3 +1434,11 @@ ESP_BLUE = BLUE_LIGHT
 ENEMY_SPEED_COLOR = BLUE_LIGHT
 
 print("[LOX DUELS] Successfully Loaded! | Theme: Blue Only")
+local function safeCall(fn)
+    if type(fn) == "function" then
+        pcall(fn)
+    end
+end
+
+safeCall(_G.__PlusAntiPacketLagger)
+safeCall(_G.__PlusLoudPacketLagger)
