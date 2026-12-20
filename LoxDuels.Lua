@@ -1,1444 +1,1422 @@
--- Edited By LOX DUELS
-_G.__PlusAntiPacketLagger = function()
--- LOX DUELS Anti Packet Lagger
--- Blue Theme | token-bucket remote limiter + lag switch detector
-
-local Players = game:GetService("Players")
-local RunService = game:GetService("RunService")
-local Stats = game:GetService("Stats")
-local UserInputService = game:GetService("UserInputService")
-local TweenService = game:GetService("TweenService")
-local HttpService = game:GetService("HttpService")
-
-local LocalPlayer = Players.LocalPlayer
-if not LocalPlayer then return end
-local PlayerGui = LocalPlayer:WaitForChild("PlayerGui")
-
-if PlayerGui:FindFirstChild("LOX_DUELS_AntiPacket") then
-    warn("[LOX DUELS] Already running - use the OPEN pill or RightShift")
-    return
-end
-
--- ===================== CONSTANTS =====================
--- Blue Shades Only
-local ACCENTS = {
-    Color3.fromRGB(0, 140, 255),    -- primary blue
-    Color3.fromRGB(30, 170, 255),   -- sky blue
-    Color3.fromRGB(0, 100, 220),    -- deep blue
-    Color3.fromRGB(80, 190, 255),   -- light blue
-    Color3.fromRGB(20, 120, 240),   -- royal blue
-    Color3.fromRGB(0, 200, 255),    -- electric blue
-}
-
-local BACKGROUNDS = {
-    "rbxassetid://114138477258742",
-}
-
--- ===================== SAVED SETTINGS =====================
-local CONFIG_FILE = "lox_duels_anti_packet.json"
-
-local config = {
-    accent = 1,
-    bg = 1,
-    bgOpacity = 60,
-    scale = 100,
-    burst = 40,
-    pps = 60,
-    enabled = true,
-    sens = 2,
-    highlight = true,
-    alerts = true,
-    danger = 40,
-    grace = 3,
-    keybind = "RightShift",
-    winX = -1,
-    winY = -1,
-    ignored = {},
-    whitelist = {},
-}
-
-pcall(function()
-    if isfile and readfile and isfile(CONFIG_FILE) then
-        local data = HttpService:JSONDecode(readfile(CONFIG_FILE))
-        for k, v in pairs(data) do
-            if config[k] ~= nil and type(v) == type(config[k]) then
-                config[k] = v
-            end
-        end
-    end
-end)
-local function clampInt(v, lo, hi)
-    return math.clamp(math.floor(v + 0.5), lo, hi)
-end
-
-local function normalizeConfig()
-    config.accent = clampInt(config.accent, 1, #ACCENTS)
-    config.bg = clampInt(config.bg, 1, #BACKGROUNDS)
-    config.bgOpacity = clampInt(config.bgOpacity, 0, 100)
-    config.scale = clampInt(config.scale, 70, 120)
-    config.burst = clampInt(config.burst, 10, 80)
-    config.pps = clampInt(config.pps, 10, 120)
-    config.sens = clampInt(config.sens, 1, 3)
-    config.danger = clampInt(config.danger, 10, 150)
-    config.grace = clampInt(config.grace, 0, 10)
-
-    local ign = {}
-    for _, id in ipairs(config.ignored) do
-        if type(id) == "number" then
-            ign[#ign + 1] = id
-        end
-    end
-    config.ignored = ign
-
-    local wl = {}
-    for _, name in ipairs(config.whitelist) do
-        if type(name) == "string" then
-            wl[#wl + 1] = name
-        end
-    end
-    config.whitelist = wl
-end
-normalizeConfig()
-
-local saveQueued = false
-local function saveConfig()
-    if not writefile or saveQueued then return end
-    saveQueued = true
-    task.delay(1, function()
-        saveQueued = false
-        pcall(function()
-            writefile(CONFIG_FILE, HttpService:JSONEncode(config))
-        end)
-    end)
-end
-
--- ===================== STATE =====================
-local state = {
-    MaxPPS = config.pps,
-    BurstLimit = config.burst,
-    Enabled = config.enabled,
-    Log = false,
-    Highlight = config.highlight,
-    Alerts = config.alerts,
-    DangerDist = config.danger,
-    danger = nil,
-    onDanger = nil,
-    Grace = config.grace,
-    MinScore = 50,
-    keybind = Enum.KeyCode.RightShift,
-    binding = false,
-    inGrace = false,
-    ignored = {},
-    whitelist = {},
-    onKeybind = nil,
-    serverLag = false,
-    serverLagFor = 0,
-    pingBase = 0,
-    onServerLag = nil,
-    totalDropped = 0,
-    locked = false,
-    ping = 0,
-    selfLagging = false,
-    laggers = {},
-    hookOk = false,
-    onFlag = nil,
-}
+-- Removed Logger By Weekly
 do
-    local okKey, kc = pcall(function()
-        return Enum.KeyCode[config.keybind]
+
+    local okGenv, strikeEnv = pcall(function()
+        return type(getgenv) == "function" and getgenv() or nil
     end)
-    if okKey and kc then
-        state.keybind = kc
+    if not okGenv or type(strikeEnv) ~= "table" then
+        strikeEnv = _G
     end
-end
-
-for _, id in ipairs(config.ignored) do
-    state.ignored[id] = true
-end
-for _, name in ipairs(config.whitelist) do
-    state.whitelist[name] = true
-end
-
-local function syncLists()
-    local ign = {}
-    for id in pairs(state.ignored) do
-        ign[#ign + 1] = id
+    if strikeEnv._StrikeSourceExecuted or _G._StrikeSourceExecuted or _G._StrikeGen ~= nil then
+        warn("[LOX] El script ya fue ejecutado una vez. No se volvera a ejecutar.")
+        return
     end
-    table.sort(ign)
-    config.ignored = ign
-
-    local wl = {}
-    for name in pairs(state.whitelist) do
-        wl[#wl + 1] = name
-    end
-    table.sort(wl)
-    config.whitelist = wl
+    strikeEnv._StrikeSourceExecuted = true
+    _G._StrikeSourceExecuted = true
 end
-
--- ===================== CORE: REMOTE LIMITER =====================
-local buckets = setmetatable({}, { __mode = "k" })
-local isOwnCall = checkcaller or function() return false end
-local remoteStats = {}
-
-local function statFor(name)
-    local st = remoteStats[name]
-    if not st then
-        st = { n = 0, rate = 0, limited = 0, last = 0 }
-        remoteStats[name] = st
-    end
-    return st
-end
-
-for name in pairs(state.whitelist) do
-    statFor(name)
-end
-
-local function shouldAllow(now, remote, st)
-    if not state.Enabled then return true end
-    local b = buckets[remote]
-    if not b then
-        b = { tokens = state.BurstLimit, last = now }
-        buckets[remote] = b
-    end
-    local elapsed = now - b.last
-    b.last = now
-    b.tokens = math.min(state.BurstLimit, b.tokens + elapsed * state.MaxPPS)
-    if b.tokens >= 1 then
-        b.tokens -= 1
-        return true
-    end
-    state.totalDropped += 1
-    st.limited += 1
-    if state.Log then
-        warn("[LOX DUELS] Remote call limited: " .. tostring(remote))
-    end
-    return false
-end
-
-local oldNamecall
-local function hookFn(self, ...)
-    if getnamecallmethod() == "FireServer" and not isOwnCall() then
-        local name = self.Name
-        local st = remoteStats[name] or statFor(name)
-        st.n += 1
-        if not state.whitelist[name] and not shouldAllow(tick(), self, st) then
-            return
-        end
-    end
-    return oldNamecall(self, ...)
-end
-
-state.hookOk = pcall(function()
-    if hookmetamethod then
-        oldNamecall = hookmetamethod(game, "__namecall", newcclosure(hookFn))
+_G._StrikeRuntimeErrors = {}
+local function strikeRunModule(name, callback)
+    local ok, result = pcall(callback)
+    if not ok then
+        _G._StrikeRuntimeErrors[name] = tostring(result)
+        warn("[LOX runtime] " .. tostring(name) .. " failed: " .. tostring(result))
     else
-        local mt = getrawmetatable(game)
-        setreadonly(mt, false)
-        oldNamecall = mt.__namecall
-        mt.__namecall = newcclosure(hookFn)
-        setreadonly(mt, true)
+        _G._StrikeRuntimeErrors[name] = nil
     end
-end)
-
-if not state.hookOk then
-    warn("[LOX DUELS] Remote hook failed - limiter off, lag detector still running")
+    return ok, result
 end
-
-local rateLast = tick()
-RunService.Heartbeat:Connect(function()
-    local now = tick()
-    local el = now - rateLast
-    if el >= 1 then
-        rateLast = now
-        for _, st in pairs(remoteStats) do
-            st.rate = math.floor((st.n - st.last) / el + 0.5)
-            st.last = st.n
-        end
-    end
-end)
--- ===================== CORE: LAG LOG & DETECTOR =====================
-local logEntries = {}
-local logId = 0
-
-local function addLog(text)
-    logId += 1
-    logEntries[#logEntries + 1] = { id = logId, time = os.date("%H:%M:%S"), text = text }
-    if #logEntries > 100 then
-        table.remove(logEntries, 1)
-    end
-end
-
-local DETECT = {
-    FreezeTime = 0.40,
-    MinSpeed = 10,
-    JumpStuds = 10,
-    FlagHold = 5,
-    SpeedMult = 1.6,
-}
-
-local SENS = {
-    { FreezeTime = 0.60, MinSpeed = 12, JumpStuds = 14, SpeedMult = 2.0, MinScore = 70 },
-    { FreezeTime = 0.40, MinSpeed = 10, JumpStuds = 10, SpeedMult = 1.6, MinScore = 50 },
-    { FreezeTime = 0.25, MinSpeed = 8,  JumpStuds = 7,  SpeedMult = 1.35, MinScore = 30 },
-}
-
-local function applySens(i)
-    local p = SENS[i]
-    DETECT.FreezeTime = p.FreezeTime
-    DETECT.MinSpeed = p.MinSpeed
-    DETECT.JumpStuds = p.JumpStuds
-    DETECT.SpeedMult = p.SpeedMult
-    state.MinScore = p.MinScore
-end
-applySens(config.sens)
-
-local tracks = {}
-local selfLagUntil = 0
-local lastBeat = tick()
-local pingNext = 0
-local graceAllUntil = 0
-local lastMyChar = nil
-local lastMyPos = nil
-local serverLagUntil = 0
-local serverLagStart = 0
-
-local pingItem
-pcall(function()
-    pingItem = Stats.Network.ServerStatsItem["Data Ping"]
-end)
-
-local function getPing()
-    if not pingItem then return 0 end
-    local ok, v = pcall(pingItem.GetValue, pingItem)
-    return ok and v or 0
-end
-
-local function setHighlight(t, on, text)
-    if on then
-        if (not t.hl or not t.hl.Parent) and t.char then
-            local hl = Instance.new("Highlight")
-            hl.Name = "LOXDUELS_Flag"
-            hl.FillColor = Color3.fromRGB(0, 140, 255)
-            hl.FillTransparency = 0.6
-            hl.OutlineColor = Color3.fromRGB(80, 190, 255)
-            hl.Parent = t.char
-            t.hl = hl
-        end
-
-        if (not t.tag or not t.tag.Parent) and t.char then
-            local adornee = t.char:FindFirstChild("Head") or t.char:FindFirstChild("HumanoidRootPart")
-            if adornee then
-                local bb = Instance.new("BillboardGui")
-                bb.Name = "LOXDUELS_Tag"
-                bb.Size = UDim2.new(0, 190, 0, 22)
-                bb.StudsOffset = Vector3.new(0, 3, 0)
-                bb.AlwaysOnTop = true
-                bb.Adornee = adornee
-
-                local lbl = Instance.new("TextLabel")
-                lbl.Name = "Text"
-                lbl.Size = UDim2.new(1, 0, 1, 0)
-                lbl.BackgroundColor3 = Color3.fromRGB(8, 16, 30)
-                lbl.BackgroundTransparency = 0.25
-                lbl.BorderSizePixel = 0
-                lbl.Font = Enum.Font.GothamBold
-                lbl.TextSize = 12
-                lbl.TextColor3 = Color3.fromRGB(80, 190, 255)
-                lbl.Parent = bb
-
-                local c = Instance.new("UICorner")
-                c.CornerRadius = UDim.new(0, 6)
-                c.Parent = lbl
-
-                bb.Parent = adornee
-                t.tag = bb
-            end
-        end
-
-        if t.tag and text then
-            local lbl = t.tag:FindFirstChild("Text")
-            if lbl then
-                lbl.Text = "LOX DUELS | " .. text
-            end
-        end
-    else
-        if t.hl then t.hl:Destroy(); t.hl = nil end
-        if t.tag then t.tag:Destroy(); t.tag = nil end
-    end
-end
-local function clearTrack(plr)
-    local t = tracks[plr]
-    if t then
-        setHighlight(t, false)
-        tracks[plr] = nil
-    end
-end
-
-Players.PlayerRemoving:Connect(clearTrack)
-
-RunService.Heartbeat:Connect(function()
-    local now = tick()
-    if now - lastBeat < 0.033 then return end
-    local dt = now - lastBeat
-    lastBeat = now
-
-    local pingFresh = false
-    if now >= pingNext then
-        pingNext = now + 0.25
-        state.ping = getPing()
-        pingFresh = true
-    end
-
-    local spike = state.ping > 450
-        or (state.pingBase > 0 and state.ping > math.max(150, state.pingBase * 2.5))
-    if pingFresh and not spike and state.ping > 0 then
-        if state.pingBase == 0 then
-            state.pingBase = state.ping
-        else
-            state.pingBase = state.pingBase * 0.95 + state.ping * 0.05
-        end
-    end
-
-    local wasServerLag = state.serverLag
-    if spike then
-        serverLagUntil = now + 2
-        if not wasServerLag then serverLagStart = now end
-    end
-    state.serverLag = now < serverLagUntil
-    state.serverLagFor = state.serverLag and (now - serverLagStart) or 0
-    if state.serverLag and not wasServerLag then
-        addLog(string.format("Server lag: ping %d ms (normal about %d ms)", math.floor(state.ping), math.floor(state.pingBase)))
-        if state.onServerLag then pcall(state.onServerLag) end
-    end
-
-    local wasSelfLagging = state.selfLagging
-    if dt > 0.2 then selfLagUntil = now + 1.5 end
-    local selfLagging = now < selfLagUntil
-    state.selfLagging = selfLagging
-    if selfLagging and not wasSelfLagging then
-        addLog(string.format("Your game hitched (%d ms frame)", math.floor(dt * 1000)))
-    end
-
-    local list = {}
-    local myChar = LocalPlayer.Character
-    local myRoot = myChar and myChar:FindFirstChild("HumanoidRootPart")
-    local nearest = nil
-
-    if myChar ~= lastMyChar then
-        lastMyChar = myChar
-        graceAllUntil = now + state.Grace
-    end
-    if myRoot then
-        local myPos = myRoot.Position
-        if lastMyPos and dt < 0.15 and (myPos - lastMyPos).Magnitude >= 60 then
-            graceAllUntil = now + state.Grace
-        end
-        lastMyPos = myPos
-    end
-    local paused = selfLagging or state.serverLag or now < graceAllUntil
-    state.inGrace = (not selfLagging) and (not state.serverLag) and now < graceAllUntil
-
-    for _, plr in ipairs(Players:GetPlayers()) do
-        if plr ~= LocalPlayer then
-            local char = plr.Character
-            local hrp = char and char:FindFirstChild("HumanoidRootPart")
-            if not hrp then
-                clearTrack(plr)
-            else
-                local t = tracks[plr]
-                if not t or t.char ~= char then
-                    if t then setHighlight(t, false) end
-                    t = {
-                        char = char, pos = hrp.Position, lastChange = now, lastVel = 0,
-                        flagUntil = 0, spikes = 0, score = 0, status = "OK", wasFlagged = false,
-                        lastToast = -100, fastSince = 0, fastUntil = 0, dist = math.huge,
-                        inDanger = false, lastDanger = -100, graceUntil = now + state.Grace,
-                    }
-                    tracks[plr] = t
-                end
-
-                local pos = hrp.Position
-                local delta = (pos - t.pos).Magnitude
-                local ignored = state.ignored[plr.UserId] == true
-                local pausedT = paused or ignored or now < t.graceUntil
-
-                if pausedT then
-                    t.pos = pos; t.lastChange = now; t.lastVel = 0; t.fastSince = 0
-                elseif delta > 0.05 then
-                    local gap = now - t.lastChange
-                    if delta >= 60 and gap < 0.15 then
-                        t.graceUntil = now + math.max(state.Grace, 1)
-                        t.lastVel = 0; t.fastSince = 0
-                    else
-                        if gap >= DETECT.FreezeTime and t.lastVel >= DETECT.MinSpeed and delta >= DETECT.JumpStuds then
-                            t.spikes += 1
-                            t.flagUntil = now + DETECT.FlagHold
-                            addLog(string.format("%s froze %.2fs, then snapped %.0f studs", plr.DisplayName, gap, delta))
-                        end
-                        if gap < 0.3 then
-                            local hum = char:FindFirstChildOfClass("Humanoid")
-                            local walk = hum and hum.WalkSpeed or 16
-                            local flat = Vector3.new(pos.X - t.pos.X, 0, pos.Z - t.pos.Z).Magnitude
-                            local speed = flat / math.max(gap, 1 / 60)
-                            if speed > walk * DETECT.SpeedMult + 6 then
-                                if t.fastSince == 0 then t.fastSince = now end
-                                if now - t.fastSince >= 0.2 then t.fastUntil = now + 1.5 end
-                            else
-                                t.fastSince = 0
-                            end
-                        else
-                            t.fastSince = 0
-                        end
-                        t.lastVel = hrp.AssemblyLinearVelocity.Magnitude
-                    end
-                    t.pos = pos; t.lastChange = now
-                end
-
-                local frozen = (not pausedT) and (now - t.lastChange) >= DETECT.FreezeTime and t.lastVel >= DETECT.MinSpeed
-                local score = 0
-                local status = "OK"
-                if not pausedT then
-                    if now < t.flagUntil then score += 60 + math.min(30, (t.spikes - 1) * 15); status = "SPIKE" end
-                    if now < t.fastUntil then score += 40; if status == "OK" then status = "FAST" end end
-                    if frozen then score += 35; if status == "OK" then status = "FROZEN" end end
-                end
-                score = math.min(score, 100)
-                t.score = score
-
-                if ignored then status = "IGNORED" elseif score < state.MinScore then status = "OK" end
-                t.status = status
-                local flagged = status ~= "OK" and status ~= "IGNORED"
-
-                local dist = myRoot and (hrp.Position - myRoot.Position).Magnitude or math.huge
-                local tagText = status .. " " .. score .. "%"
-                if dist < math.huge then tagText = tagText .. " " .. math.floor(dist) .. " studs" end
-                setHighlight(t, flagged and state.Highlight, tagText)
-
-                if flagged and not t.wasFlagged and (now - t.lastToast) > 8 then
-                    t.lastToast = now
-                    addLog(string.format("%s flagged: %s (score %d)", plr.DisplayName, status, score))
-                    if state.onFlag then pcall(state.onFlag, plr, t) end
-                end
-                t.wasFlagged = flagged
-                t.dist = dist
-                local inDanger = flagged and dist <= state.DangerDist
-                if inDanger and not t.inDanger and (now - t.lastDanger) > 4 then
-                    t.lastDanger = now
-                    addLog(string.format("%s is lagging within %d studs", plr.DisplayName, math.floor(dist)))
-                    if state.onDanger then pcall(state.onDanger, plr, dist) end
-                end
-                t.inDanger = inDanger
-                if inDanger and (not nearest or dist < nearest.dist) then nearest = { name = plr.DisplayName, dist = dist } end
-                if flagged then
-                    local name = plr.DisplayName
-                    if t.spikes > 0 then name = name .. " x" .. t.spikes end
-                    list[#list + 1] = name
-                end
-            end
-        end
-    end
-    state.laggers = list
-    state.danger = nearest
-end)
--- ===================== UI: BLUE THEME + HELPERS =====================
-local BG = Color3.fromRGB(6, 12, 24)
-local CARD = Color3.fromRGB(12, 24, 46)
-local TEXT = Color3.fromRGB(220, 238, 255)
-local MUTED = Color3.fromRGB(110, 150, 200)
-local GOOD = Color3.fromRGB(0, 180, 255)
-local WARN = Color3.fromRGB(60, 140, 240)
-local BAD = Color3.fromRGB(0, 90, 210)
-
-local function make(class, props, parent)
-    local o = Instance.new(class)
-    for k, v in pairs(props) do o[k] = v end
-    o.Parent = parent
-    return o
-end
-
-local function corner(o, r) return make("UICorner", { CornerRadius = UDim.new(0, r) }, o) end
-local function stroke(o, color, transparency, thickness)
-    return make("UIStroke", { Color = color, Transparency = transparency, Thickness = thickness or 1, ApplyStrokeMode = Enum.ApplyStrokeMode.Border }, o)
-end
-local function tween(o, t, props, style)
-    TweenService:Create(o, TweenInfo.new(t, style or Enum.EasingStyle.Quad, Enum.EasingDirection.Out), props):Play()
-end
-
-local function label(parent, props)
-    local p = { BackgroundTransparency = 1, Font = Enum.Font.Gotham, TextSize = 12, TextColor3 = TEXT, TextXAlignment = Enum.TextXAlignment.Left }
-    for k, v in pairs(props) do p[k] = v end
-    return make("TextLabel", p, parent)
-end
-
-local function card(parent, height)
-    local f = make("Frame", { Size = UDim2.new(1, 0, 0, height), BackgroundColor3 = CARD, BackgroundTransparency = 0.25, BorderSizePixel = 0 }, parent)
-    corner(f, 8)
-    return f
-end
-
-local accent = ACCENTS[config.accent]
-local accentHooks = {}
-local function onAccent(fn) accentHooks[#accentHooks + 1] = fn end
-local function bindAccent(obj, prop)
-    obj[prop] = accent
-    onAccent(function(c) if obj.Parent then tween(obj, 0.25, { [prop] = c }) end end)
-end
-local function setAccent(i)
-    accent = ACCENTS[i]; config.accent = i
-    for _, fn in ipairs(accentHooks) do fn(accent) end
-    saveConfig()
-end
-
-local clampWindow
-local function makeDraggable(handle, target, canDrag)
-    local dragging, dragStart, startCenter, moved = false, nil, nil, false
-    handle.InputBegan:Connect(function(input)
-        if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
-            if canDrag and not canDrag() then return end
-            dragging = true; moved = false; dragStart = input.Position
-            local ap, as = target.AbsolutePosition, target.AbsoluteSize
-            startCenter = Vector2.new(ap.X + as.X * 0.5, ap.Y + as.Y * 0.5)
-        end
+local function tween(instance, duration, properties)
+    local ok, result = pcall(function()
+        return game:GetService("TweenService"):Create(instance, TweenInfo.new(duration), properties)
     end)
-    UserInputService.InputChanged:Connect(function(input)
-        if dragging and (input.UserInputType == Enum.UserInputType.MouseMovement or input.UserInputType == Enum.UserInputType.Touch) then
-            local d = input.Position - dragStart
-            if math.abs(d.X) > 6 or math.abs(d.Y) > 6 then moved = true end
-            target.Position = UDim2.new(0, startCenter.X + d.X, 0, startCenter.Y + d.Y)
-            if clampWindow then clampWindow() end
-        end
-    end)
-    UserInputService.InputEnded:Connect(function(input)
-        if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
-            if dragging then dragging = false; if clampWindow then clampWindow(true) end end
-        end
-    end)
-    return function() return moved end
-end
-
-local WIN_W, WIN_H = 340, 490
-local ScreenGui = make("ScreenGui", { Name = "LOX_DUELS_AntiPacket", ResetOnSpawn = false, ZIndexBehavior = Enum.ZIndexBehavior.Sibling }, PlayerGui)
-local Root = make("Frame", { Name = "Root", Size = UDim2.new(0, WIN_W, 0, WIN_H), AnchorPoint = Vector2.new(0.5, 0.5), Position = UDim2.new(0.5, 0, 0.5, 0), BackgroundTransparency = 1 }, ScreenGui)
-local UserScale = make("UIScale", { Scale = config.scale / 100 }, Root)
-local Main = make("Frame", { Name = "Main", Size = UDim2.new(1, 0, 1, 0), AnchorPoint = Vector2.new(0.5, 0.5), Position = UDim2.new(0.5, 0, 0.5, 0), BackgroundColor3 = BG, BorderSizePixel = 0, Active = true, ClipsDescendants = true }, Root)
-corner(Main, 12)
-stroke(Main, Color3.fromRGB(0, 150, 255), 0.4, 1.5)
-local OpenScale = make("UIScale", { Scale = 1 }, Main)
-local BgImage = make("ImageLabel", { Name = "Background", Size = UDim2.new(1, 0, 1, 0), BackgroundTransparency = 1, Image = BACKGROUNDS[config.bg], ScaleType = Enum.ScaleType.Crop, ImageTransparency = 1 - config.bgOpacity / 100 }, Main)
-corner(BgImage, 12)
-local Overlay = make("Frame", { Size = UDim2.new(1, 0, 1, 0), BackgroundColor3 = BG, BackgroundTransparency = 0.3, BorderSizePixel = 0 }, Main)
-corner(Overlay, 12)
-
-local TitleBar = make("Frame", { Size = UDim2.new(1, 0, 0, 40), BackgroundColor3 = Color3.fromRGB(8, 18, 36), BackgroundTransparency = 0.15, BorderSizePixel = 0 }, Main)
-local TitleAccent = make("Frame", { Size = UDim2.new(0, 3, 0, 16), Position = UDim2.new(0, 12, 0.5, -8), BorderSizePixel = 0 }, TitleBar)
-corner(TitleAccent, 2)
-bindAccent(TitleAccent, "BackgroundColor3")
-label(TitleBar, { Size = UDim2.new(1, -100, 1, 0), Position = UDim2.new(0, 24, 0, 0), Text = "LOX DUELS | ANTI PACKET", Font = Enum.Font.GothamBold, TextSize = 12, TextColor3 = Color3.fromRGB(80, 190, 255) })
-local LockBtn = make("TextButton", { Size = UDim2.new(0, 28, 0, 28), Position = UDim2.new(1, -70, 0, 6), BackgroundColor3 = Color3.fromRGB(16, 32, 60), Text = "🔓", Font = Enum.Font.GothamBold, TextSize = 13, TextColor3 = TEXT, BorderSizePixel = 0 }, TitleBar)
-corner(LockBtn, 7)
-local CloseBtn = make("TextButton", { Size = UDim2.new(0, 28, 0, 28), Position = UDim2.new(1, -36, 0, 6), BackgroundColor3 = Color3.fromRGB(16, 32, 60), Text = "×", Font = Enum.Font.GothamBold, TextSize = 18, TextColor3 = TEXT, BorderSizePixel = 0 }, TitleBar)
-corner(CloseBtn, 7)
-
-LockBtn.MouseButton1Click:Connect(function()
-    state.locked = not state.locked
-    LockBtn.Text = state.locked and "🔒" or "🔓"
-    tween(LockBtn, 0.15, { BackgroundColor3 = state.locked and Color3.fromRGB(0, 90, 190) or Color3.fromRGB(16, 32, 60) })
-end)
-
-makeDraggable(TitleBar, Root, function() return not state.locked end)
-
-clampWindow = function(save)
-    local screen = ScreenGui.AbsoluteSize
-    if screen.X <= 0 or screen.Y <= 0 then return end
-    local size = Root.AbsoluteSize
-    local barH = 40 * (config.scale / 100)
-    local hw, hh = size.X * 0.5, size.Y * 0.5
-    local p = Root.Position
-    local cx = p.X.Scale * screen.X + p.X.Offset
-    local cy = p.Y.Scale * screen.Y + p.Y.Offset
-    if size.X <= screen.X then cx = math.clamp(cx, hw, screen.X - hw) else cx = math.clamp(cx, 80 - hw, screen.X - 80 + hw) end
-    cy = math.clamp(cy, hh, math.max(hh, screen.Y - barH - hh + barH))
-    if cy - hh > screen.Y - barH then cy = screen.Y - barH + hh end
-    Root.Position = UDim2.new(cx / screen.X, 0, cy / screen.Y, 0)
-    if save then config.winX = cx / screen.X; config.winY = cy / screen.Y; saveConfig() end
-end
-
-task.defer(function()
-    if config.winX >= 0 and config.winX <= 1 and config.winY >= 0 and config.winY <= 1 then
-        Root.Position = UDim2.new(config.winX, 0, config.winY, 0)
+    if ok and result then
+        result:Play()
+        return result
     end
-    clampWindow()
-end)
-ScreenGui:GetPropertyChangedSignal("AbsoluteSize"):Connect(function() clampWindow() end)
-UserScale:GetPropertyChangedSignal("Scale"):Connect(function() task.defer(clampWindow) end)
-
-local TABS = { "HOME", "DETECT", "LOG", "REMOTE", "STYLE", "MORE" }
-local TabBar = make("Frame", { Position = UDim2.new(0, 0, 0, 40), Size = UDim2.new(1, 0, 0, 34), BackgroundTransparency = 1 }, Main)
-local Underline = make("Frame", { Size = UDim2.new(1 / #TABS, 0, 0, 2), Position = UDim2.new(0, 0, 1, -2), BorderSizePixel = 0 }, TabBar)
-bindAccent(Underline, "BackgroundColor3")
-local Content = make("Frame", { Position = UDim2.new(0, 10, 0, 82), Size = UDim2.new(1, -20, 0, 384), BackgroundTransparency = 1 }, Main)
-local FooterLbl = label(Main, { Size = UDim2.new(1, -24, 0, 16), Position = UDim2.new(0, 12, 1, -22), Text = "LOX DUELS | " .. state.keybind.Name .. ": toggle menu", TextSize = 10, TextColor3 = MUTED })
-
-local function createSlider(parent, name, min, max, default, fmt, callback)
-    local holder = card(parent, 46)
-    label(holder, { Size = UDim2.new(0.6, 0, 0, 18), Position = UDim2.new(0, 10, 0, 5), Text = name })
-    local valueLbl = label(holder, { Size = UDim2.new(0.4, -10, 0, 18), Position = UDim2.new(0.6, 0, 0, 5), TextXAlignment = Enum.TextXAlignment.Right, Font = Enum.Font.GothamBold })
-    local hit = make("TextButton", { Size = UDim2.new(1, -20, 0, 20), Position = UDim2.new(0, 10, 0, 22), BackgroundTransparency = 1, Text = "", AutoButtonColor = false }, holder)
-    local bar = make("Frame", { Size = UDim2.new(1, 0, 0, 6), Position = UDim2.new(0, 0, 0.5, -3), BackgroundColor3 = Color3.fromRGB(20, 40, 75), BorderSizePixel = 0 }, hit)
-    corner(bar, 3)
-    local fill = make("Frame", { Size = UDim2.new(0, 0, 1, 0), BorderSizePixel = 0 }, bar)
-    corner(fill, 3)
-    bindAccent(fill, "BackgroundColor3")
-    local knob = make("Frame", { Size = UDim2.new(0, 14, 0, 14), AnchorPoint = Vector2.new(0.5, 0.5), Position = UDim2.new(0, 0, 0.5, 0), BackgroundColor3 = Color3.new(1, 1, 1), BorderSizePixel = 0, ZIndex = 2 }, bar)
-    corner(knob, 7)
-
-    local function show(value)
-        local rel = (value - min) / (max - min)
-        fill.Size = UDim2.new(rel, 0, 1, 0); knob.Position = UDim2.new(rel, 0, 0.5, 0); valueLbl.Text = fmt(value)
-    end
-    show(default)
-    local dragging = false
-    local function update(x)
-        local w = math.max(bar.AbsoluteSize.X, 1)
-        local rel = math.clamp((x - bar.AbsolutePosition.X) / w, 0, 1)
-        local value = math.floor(min + (max - min) * rel + 0.5)
-        show(value); callback(value)
-    end
-    hit.InputBegan:Connect(function(input) if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then dragging = true; update(input.Position.X) end end)
-    UserInputService.InputChanged:Connect(function(input) if dragging and (input.UserInputType == Enum.UserInputType.MouseMovement or input.UserInputType == Enum.UserInputType.Touch) then update(input.Position.X) end end)
-    UserInputService.InputEnded:Connect(function(input) if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then dragging = false end end)
-    return holder, function(value) show(value); callback(value) end
+    return nil
 end
-local TRACK_OFF = Color3.fromRGB(22, 42, 78)
-local function createToggle(parent, text, default, callback)
-    local holder = card(parent, 34)
-    label(holder, { Size = UDim2.new(1, -70, 1, 0), Position = UDim2.new(0, 10, 0, 0), Text = text })
-    local track = make("TextButton", { Size = UDim2.new(0, 38, 0, 20), Position = UDim2.new(1, -48, 0.5, -10), Text = "", AutoButtonColor = false, BorderSizePixel = 0, BackgroundColor3 = TRACK_OFF }, holder)
-    corner(track, 10)
-    local knob = make("Frame", { Size = UDim2.new(0, 14, 0, 14), Position = UDim2.new(0, 3, 0.5, -7), BackgroundColor3 = Color3.new(1, 1, 1), BorderSizePixel = 0 }, track)
-    corner(knob, 7)
-    local on = default
-    local function render(animate)
-        local goalPos = on and UDim2.new(0, 21, 0.5, -7) or UDim2.new(0, 3, 0.5, -7)
-        local goalCol = on and accent or TRACK_OFF
-        if animate then tween(knob, 0.15, { Position = goalPos }); tween(track, 0.15, { BackgroundColor3 = goalCol })
-        else knob.Position = goalPos; track.BackgroundColor3 = goalCol end
-    end
-    render(false)
-    onAccent(function() render(true) end)
-    track.MouseButton1Click:Connect(function() on = not on; render(true); callback(on) end)
-    return holder
-end
-
-local function createSegmented(parent, title, options, default, callback)
-    local holder = card(parent, 52)
-    label(holder, { Size = UDim2.new(1, -20, 0, 14), Position = UDim2.new(0, 10, 0, 5), Text = title, TextSize = 10, TextColor3 = MUTED, Font = Enum.Font.GothamBold })
-    local row = make("Frame", { Size = UDim2.new(1, -20, 0, 24), Position = UDim2.new(0, 10, 0, 22), BackgroundTransparency = 1 }, holder)
-    local selected = default; local btns = {}; local count = #options
-    local function render()
-        for i, b in ipairs(btns) do
-            local sel = (i == selected)
-            tween(b, 0.15, { BackgroundColor3 = sel and accent or Color3.fromRGB(16, 32, 60), TextColor3 = sel and Color3.new(1, 1, 1) or MUTED })
-        end
-    end
-    for i, opt in ipairs(options) do
-        local b = make("TextButton", { Size = UDim2.new(1 / count, -4, 1, 0), Position = UDim2.new((i - 1) / count, 2, 0, 0), BackgroundColor3 = Color3.fromRGB(16, 32, 60), Text = opt, Font = Enum.Font.GothamBold, TextSize = 11, TextColor3 = MUTED, BorderSizePixel = 0, AutoButtonColor = false }, row)
-        corner(b, 6); btns[i] = b
-        b.MouseButton1Click:Connect(function() selected = i; render(); callback(i) end)
-    end
-    render(); onAccent(render)
-    return holder, function(i) selected = i; render(); callback(i) end
-end
-
-local function createButton(parent, text, height, callback)
-    local b = make("TextButton", { Size = UDim2.new(1, 0, 0, height), BackgroundColor3 = Color3.fromRGB(16, 32, 60), Text = text, Font = Enum.Font.GothamBold, TextSize = 11, TextColor3 = TEXT, BorderSizePixel = 0, AutoButtonColor = true }, parent)
-    corner(b, 8); b.MouseButton1Click:Connect(callback)
-    return b
-end
-
-local function newPage()
-    local page = make("Frame", { Size = UDim2.new(1, 0, 1, 0), BackgroundTransparency = 1, Visible = false }, Content)
-    make("UIListLayout", { Padding = UDim.new(0, 8), SortOrder = Enum.SortOrder.LayoutOrder }, page)
-    return page
-end
-
-local updaters = {}; local controls = {}; local toast
-local PROFILES = { { sens = 3, danger = 50, grace = 3 }, { sens = 1, danger = 25, grace = 4 } }
-
-local function createButtonRow(parent, leftText, leftCb, rightText, rightCb)
-    local row = make("Frame", { Size = UDim2.new(1, 0, 0, 30), BackgroundTransparency = 1 }, parent)
-    local function btn(text, x, off, cb)
-        local b = make("TextButton", { Size = UDim2.new(0.5, -4, 1, 0), Position = UDim2.new(x, off, 0, 0), BackgroundColor3 = Color3.fromRGB(16, 32, 60), Text = text, Font = Enum.Font.GothamBold, TextSize = 11, TextColor3 = TEXT, BorderSizePixel = 0, AutoButtonColor = true }, row)
-        corner(b, 8); b.MouseButton1Click:Connect(cb)
-    end
-    btn(leftText, 0, 0, leftCb); btn(rightText, 0.5, 4, rightCb)
-    return row
-end
-local function buildHome(page)
-    local status = card(page, 62)
-    stroke(status, Color3.fromRGB(0, 150, 255), 0.5, 1)
-    local dot = make("Frame", { Size = UDim2.new(0, 12, 0, 12), Position = UDim2.new(0, 14, 0, 14), BackgroundColor3 = GOOD, BorderSizePixel = 0 }, status)
-    corner(dot, 6)
-    local title = label(status, { Size = UDim2.new(1, -46, 0, 20), Position = UDim2.new(0, 36, 0, 10), Font = Enum.Font.GothamBold, TextSize = 14 })
-    local sub = label(status, { Size = UDim2.new(1, -46, 0, 18), Position = UDim2.new(0, 36, 0, 34), TextSize = 11, TextColor3 = MUTED })
-
-    createSegmented(page, "LOX DUELS PROFILE", { "DUEL", "CASUAL" }, 0, function(i)
-        local p = PROFILES[i]
-        if controls.sens then controls.sens(p.sens) end
-        if controls.danger then controls.danger(p.danger) end
-        if controls.grace then controls.grace(p.grace) end
-    end)
-
-    createToggle(page, "Remote limiter", state.Enabled, function(on) state.Enabled = on; config.enabled = on; saveConfig() end)
-    createSlider(page, "Burst Limit", 10, 80, state.BurstLimit, function(v) return v .. " calls" end, function(v) state.BurstLimit = v; config.burst = v; saveConfig() end)
-    createSlider(page, "Max PPS", 10, 120, state.MaxPPS, function(v) return v .. " /s" end, function(v) state.MaxPPS = v; config.pps = v; saveConfig() end)
-
-    local graph = card(page, 56)
-    local pingTitle = label(graph, { Size = UDim2.new(0.65, 0, 0, 16), Position = UDim2.new(0, 10, 0, 4), Text = "PING", TextSize = 10, TextColor3 = MUTED, Font = Enum.Font.GothamBold })
-    local pingLbl = label(graph, { Size = UDim2.new(0.35, -10, 0, 16), Position = UDim2.new(0.65, 0, 0, 4), TextXAlignment = Enum.TextXAlignment.Right, TextSize = 11, Font = Enum.Font.GothamBold })
-    local area = make("Frame", { Position = UDim2.new(0, 10, 0, 22), Size = UDim2.new(1, -20, 1, -28), BackgroundTransparency = 1 }, graph)
-
-    local N = 36; local samples = {}; local bars = {}
-    for i = 1, N do
-        samples[i] = 0
-        bars[i] = make("Frame", { AnchorPoint = Vector2.new(0, 1), Position = UDim2.new((i - 1) / N, 0, 1, 0), Size = UDim2.new(1 / N, -2, 0.05, 0), BackgroundColor3 = GOOD, BorderSizePixel = 0 }, area)
-        corner(bars[i], 1)
-    end
-
-    createButton(page, "RESET COUNTER", 30, function()
-        state.totalDropped = 0
-        for _, st in pairs(remoteStats) do st.limited = 0 end
-    end)
-
-    updaters[#updaters + 1] = function()
-        local c, txt
-        if state.serverLag then c, txt = BAD, "SERVER LAG"
-        elseif not state.hookOk then c, txt = WARN, "LIMITER UNAVAILABLE"
-        elseif state.Enabled then c, txt = GOOD, "LOX DUELS ACTIVE"
-        else c, txt = BAD, "LIMITER OFF" end
-        dot.BackgroundColor3 = c; title.Text = txt; title.TextColor3 = c
-        sub.Text = string.format("Ping %d ms  |  %d calls limited", math.floor(state.ping), state.totalDropped)
-        table.remove(samples, 1); samples[N] = state.ping
-        for i = 1, N do
-            local v = samples[i]
-            bars[i].Size = UDim2.new(1 / N, -2, math.clamp(v / 300, 0.05, 1), 0)
-            bars[i].BackgroundColor3 = (v < 100 and GOOD) or (v < 200 and WARN) or BAD
-        end
-        pingLbl.Text = math.floor(state.ping) .. " ms"
-    end
-end
-
-local function buildDetect(page)
-    local banner = card(page, 44)
-    local bStroke = stroke(banner, GOOD, 0.5, 1)
-    local bText = label(banner, { Size = UDim2.new(1, -20, 1, 0), Position = UDim2.new(0, 10, 0, 0), Font = Enum.Font.GothamBold, TextSize = 11, TextWrapped = true, TextXAlignment = Enum.TextXAlignment.Center })
-    local _, setSens = createSegmented(page, "SENSITIVITY", { "LOW", "MEDIUM", "HIGH" }, config.sens, function(i) config.sens = i; applySens(i); saveConfig() end)
-    controls.sens = setSens
-    createToggle(page, "Highlight flagged players", state.Highlight, function(on) state.Highlight = on; config.highlight = on; saveConfig() end)
-    createToggle(page, "Pop-up alerts", state.Alerts, function(on) state.Alerts = on; config.alerts = on; saveConfig() end)
-    local _, setDanger = createSlider(page, "Danger distance", 10, 150, state.DangerDist, function(v) return v .. " studs" end, function(v) state.DangerDist = v; config.danger = v; saveConfig() end)
-    controls.danger = setDanger
-
-    local listFrame = make("ScrollingFrame", { Size = UDim2.new(1, 0, 0, 90), BackgroundColor3 = CARD, BackgroundTransparency = 0.25, BorderSizePixel = 0, ScrollBarThickness = 3, CanvasSize = UDim2.new(), AutomaticCanvasSize = Enum.AutomaticSize.Y }, page)
-    corner(listFrame, 8)
-    make("UIListLayout", { Padding = UDim.new(0, 4), SortOrder = Enum.SortOrder.LayoutOrder }, listFrame)
-
-    updaters[#updaters + 1] = function()
-        local c, txt
-        if state.serverLag then c, txt = BAD, "SERVER LAG DETECTED"
-        elseif #state.laggers > 0 then c, txt = BAD, "LAG SWITCH DETECTED\n" .. table.concat(state.laggers, ", ")
-        else c, txt = GOOD, "ALL CLEAR\nLOX DUELS Protection" end
-        bText.Text = txt; bText.TextColor3 = c; bStroke.Color = c
-    end
-end
-local function buildStyle(page)
-    local sw = card(page, 52)
-    label(sw, { Size = UDim2.new(1, -20, 0, 14), Position = UDim2.new(0, 10, 0, 5), Text = "BLUE ACCENT COLOR", TextSize = 10, TextColor3 = MUTED, Font = Enum.Font.GothamBold })
-    local swStrokes = {}
-    for i, col in ipairs(ACCENTS) do
-        local b = make("TextButton", { Size = UDim2.new(0, 22, 0, 22), Position = UDim2.new(0, 10 + (i - 1) * 32, 0, 24), BackgroundColor3 = col, Text = "", AutoButtonColor = false, BorderSizePixel = 0 }, sw)
-        corner(b, 11)
-        swStrokes[i] = stroke(b, Color3.new(1, 1, 1), i == config.accent and 0 or 1, 2)
-        b.MouseButton1Click:Connect(function()
-            setAccent(i)
-            for j, s in ipairs(swStrokes) do tween(s, 0.15, { Transparency = (j == i) and 0 or 1 }) end
-        end)
-    end
-    createSlider(page, "Background opacity", 0, 100, config.bgOpacity, function(v) return v .. "%" end, function(v) config.bgOpacity = v; BgImage.ImageTransparency = 1 - v / 100; saveConfig() end)
-    createSlider(page, "Menu size", 70, 120, config.scale, function(v) return v .. "%" end, function(v) config.scale = v; UserScale.Scale = v / 100; saveConfig() end)
-end
-
-local function buildLog(page)
-    local listFrame = make("ScrollingFrame", { Size = UDim2.new(1, 0, 0, 320), BackgroundColor3 = CARD, BackgroundTransparency = 0.25, BorderSizePixel = 0, ScrollBarThickness = 3, CanvasSize = UDim2.new(), AutomaticCanvasSize = Enum.AutomaticSize.Y }, page)
-    corner(listFrame, 8)
-    make("UIListLayout", { Padding = UDim.new(0, 4), SortOrder = Enum.SortOrder.LayoutOrder }, listFrame)
-    createButtonRow(page, "COPY LOG", function()
-        if #logEntries == 0 then toast("Log is empty", MUTED); return end
-        local lines = {}
-        for _, e in ipairs(logEntries) do lines[#lines + 1] = "[" .. e.time .. "] " .. e.text end
-        if setclipboard then setclipboard(table.concat(lines, "\n")); toast("Log copied", GOOD) end
-    end, "CLEAR", function() for i = #logEntries, 1, -1 do logEntries[i] = nil end end)
-end
-
-local function buildRemote(page)
-    local listFrame = make("ScrollingFrame", { Size = UDim2.new(1, 0, 0, 320), BackgroundColor3 = CARD, BackgroundTransparency = 0.25, BorderSizePixel = 0, ScrollBarThickness = 3, CanvasSize = UDim2.new(), AutomaticCanvasSize = Enum.AutomaticSize.Y }, page)
-    corner(listFrame, 8)
-    make("UIListLayout", { Padding = UDim.new(0, 4), SortOrder = Enum.SortOrder.LayoutOrder }, listFrame)
-end
-
-local function buildMore(page)
-    local _, setGrace = createSlider(page, "Round grace", 0, 10, state.Grace, function(v) return v .. " s" end, function(v) state.Grace = v; config.grace = v; saveConfig() end)
-    controls.grace = setGrace
-end
-
-local pages = {}
-for i = 1, #TABS do pages[i] = newPage() end
-buildHome(pages[1]); buildDetect(pages[2]); buildLog(pages[3]); buildRemote(pages[4]); buildStyle(pages[5]); buildMore(pages[6])
-
-local tabButtons = {}
-local function selectTab(i)
-    for idx, p in ipairs(pages) do p.Visible = (idx == i) end
-    for idx, b in ipairs(tabButtons) do tween(b, 0.15, { TextColor3 = (idx == i) and TEXT or MUTED }) end
-    tween(Underline, 0.2, { Position = UDim2.new((i - 1) / #TABS, 0, 1, -2) })
-end
-for i, name in ipairs(TABS) do
-    local b = make("TextButton", { Size = UDim2.new(1 / #TABS, 0, 1, -2), Position = UDim2.new((i - 1) / #TABS, 0, 0, 0), BackgroundTransparency = 1, Text = name, Font = Enum.Font.GothamBold, TextSize = 10, TextColor3 = MUTED }, TabBar)
-    tabButtons[i] = b; b.MouseButton1Click:Connect(function() selectTab(i) end)
-end
-selectTab(1)
-
-local Pill = make("TextButton", { Name = "OpenPill", Size = UDim2.new(0, 105, 0, 30), Position = UDim2.new(0, 16, 0.5, -15), BackgroundColor3 = Color3.fromRGB(8, 18, 36), Text = "LOX DUELS", Font = Enum.Font.GothamBold, TextSize = 11, TextColor3 = Color3.fromRGB(80, 190, 255), TextXAlignment = Enum.TextXAlignment.Left, BorderSizePixel = 0, AutoButtonColor = false, Visible = false }, ScreenGui)
-corner(Pill, 15); stroke(Pill, Color3.fromRGB(0, 150, 255), 0.3, 1.5); make("UIPadding", { PaddingLeft = UDim.new(0, 26) }, Pill)
-local PillDot = make("Frame", { Size = UDim2.new(0, 10, 0, 10), Position = UDim2.new(0, -18, 0.5, -5), BackgroundColor3 = GOOD, BorderSizePixel = 0 }, Pill)
-corner(PillDot, 5)
-local pillWasDragged = makeDraggable(Pill, Pill)
-
-local menuOpen = true
-local function setMenuVisible(v)
-    if v == menuOpen then return end
-    menuOpen = v
-    if v then Pill.Visible = false; Root.Visible = true; OpenScale.Scale = 0.85; tween(OpenScale, 0.22, { Scale = 1 }, Enum.EasingStyle.Back)
-    else tween(OpenScale, 0.15, { Scale = 0.85 }); task.delay(0.15, function() if not menuOpen then Root.Visible = false; Pill.Visible = true end end) end
-end
-CloseBtn.MouseButton1Click:Connect(function() setMenuVisible(false) end)
-Pill.MouseButton1Click:Connect(function() if pillWasDragged() then return end; setMenuVisible(true) end)
-UserInputService.InputBegan:Connect(function(input, gpe)
-    if not gpe and input.KeyCode == state.keybind then setMenuVisible(not menuOpen) end
-end)
-
-local acc = 0
-RunService.Heartbeat:Connect(function(dt)
-    acc += dt; if acc < 0.25 then return end; acc = 0
-    if not menuOpen then return end
-    for _, fn in ipairs(updaters) do pcall(fn) end
-end)
-
-print("[LOX DUELS] Anti Packet Lagger Loaded — Blue Theme")
-end
-_G.__PlusLoudPacketLagger = function()
---[[
-	LOX DUELS PACKET LAGGER (Blue Theme)
-]]
-
-local Players           = game:GetService("Players")
-local TweenService      = game:GetService("TweenService")
-local UserInputService  = game:GetService("UserInputService")
-local RunService        = game:GetService("RunService")
-local HttpService       = game:GetService("HttpService")
-local ReplicatedStorage = game:GetService("ReplicatedStorage")
-
-local player    = Players.LocalPlayer
-local playerGui = player:WaitForChild("PlayerGui")
-
-local old = playerGui:FindFirstChild("LOXDUELSPACKETLAGGER")
-if old then old:Destroy() end
-
-local FILE = "lox_duels_packet_lagger.json"
-local cfg = { Key = "G", Sounds = true, Collapsed = false, CardPos = nil, Intensity = 10000, WalkStuds = 8, WalkDelay = 0.1 }
-pcall(function()
-	if isfile and isfile(FILE) then
-		local data = HttpService:JSONDecode(readfile(FILE))
-		for k in pairs(cfg) do if data[k] ~= nil then cfg[k] = data[k] end end
-	end
-end)
-local saveToken = 0
-local function save()
-	saveToken += 1
-	local token = saveToken
-	task.delay(0.4, function()
-		if token ~= saveToken then return end
-		pcall(function() if writefile then writefile(FILE, HttpService:JSONEncode(cfg)) end end)
-	end)
-end
-local function packPos(p) return { p.X.Scale, p.X.Offset, p.Y.Scale, p.Y.Offset } end
-local function unpackPos(t, fallback)
-	if type(t) == "table" and #t == 4 then return UDim2.new(t[1], t[2], t[3], t[4]) end
-	return fallback
-end
-
--- Look (LOX DUELS Blue Theme)
-local C = {
-	Bg    = Color3.fromRGB(6, 12, 24),
-	Raise = Color3.fromRGB(12, 24, 46),
-	Line  = Color3.fromRGB(0, 120, 220),
-	Dim   = Color3.fromRGB(90, 140, 200),
-	Sub   = Color3.fromRGB(150, 195, 255),
-	Text  = Color3.fromRGB(230, 245, 255),
-	White = Color3.fromRGB(255, 255, 255),
-	On    = Color3.fromRGB(0, 170, 255),
-	On2   = Color3.fromRGB(0, 110, 255),
-}
-local FONT, FONT_B, FONT_K = Enum.Font.Gotham, Enum.Font.GothamMedium, Enum.Font.GothamBold
-
-local function new(class, props, kids)
-	local o = Instance.new(class)
-	for k, v in pairs(props or {}) do o[k] = v end
-	for _, c in ipairs(kids or {}) do c.Parent = o end
-	return o
-end
-local function tween(o, t, props, style, dir)
-	local tw = TweenService:Create(o, TweenInfo.new(t, style or Enum.EasingStyle.Quad, dir or Enum.EasingDirection.Out), props)
-	tw:Play(); return tw
-end
-local function corner(r) return new("UICorner", { CornerRadius = UDim.new(0, r) }) end
-local function round() return new("UICorner", { CornerRadius = UDim.new(1, 0) }) end
-local function stroke(col, tr, th)
-	return new("UIStroke", { Color = col, Transparency = tr or 0, Thickness = th or 1, ApplyStrokeMode = Enum.ApplyStrokeMode.Border })
-end
-local function label(props)
-	props.BackgroundTransparency = 1; props.Font = props.Font or FONT; props.TextSize = props.TextSize or 12
-	props.TextColor3 = props.TextColor3 or C.Text; props.TextXAlignment = props.TextXAlignment or Enum.TextXAlignment.Left
-	return new("TextLabel", props)
-end
-
-local gui = new("ScreenGui", {
-	Name = "LOXDUELSPACKETLAGGER", ResetOnSpawn = false, IgnoreGuiInset = true,
-	ZIndexBehavior = Enum.ZIndexBehavior.Sibling, DisplayOrder = 100, Parent = playerGui,
-})
-
-local active = false; local activeSince = 0; local hooks = {}; local setActive
-local touchOnly = UserInputService.TouchEnabled and not UserInputService.KeyboardEnabled
-local W, H = 262, 380
-
-local card = new("Frame", {
-	AnchorPoint = Vector2.new(0.5, 0.5), Position = unpackPos(cfg.CardPos, UDim2.fromScale(0.5, 0.5)),
-	Size = UDim2.fromOffset(W, H), BackgroundColor3 = C.Bg, BackgroundTransparency = 0.12,
-	BorderSizePixel = 0, ClipsDescendants = true, Parent = gui,
-}, { corner(12) })
-local cardStroke = stroke(C.On, 0.3, 1.5); cardStroke.Parent = card
-local cardScale = new("UIScale", { Parent = card })
-
-local function fitScale()
-	local cam = workspace.CurrentCamera
-	local vs = cam and cam.ViewportSize or Vector2.new(1280, 720)
-	local base = touchOnly and 1.12 or 1
-	cardScale.Scale = math.clamp(math.min(base, (vs.X - 16) / W, (vs.Y - 16) / H), 0.55, 1.3)
-end
-fitScale()
-if workspace.CurrentCamera then workspace.CurrentCamera:GetPropertyChangedSignal("ViewportSize"):Connect(fitScale) end
-
-local title = label({
-	Text = 'LOX DUELS <font color="#00aaff">LAGGER</font>', RichText = true,
-	Font = FONT_K, TextSize = 14, TextColor3 = C.Text,
-	Position = UDim2.fromOffset(16, 0), Size = UDim2.new(1, -72, 0, 38), Parent = card,
-})
-local miniToggleBtn = new("TextButton", {
-	AnchorPoint = Vector2.new(1, 0), Position = UDim2.new(1, -40, 0.5, -13), Size = UDim2.fromOffset(40, 26),
-	BackgroundColor3 = C.Raise, AutoButtonColor = false, Font = FONT_K, TextSize = 11,
-	TextColor3 = C.White, Text = "START", Visible = false, ZIndex = 10, Parent = card,
-}, { corner(6) })
-local miniToggleStroke = stroke(C.Line, 0.2, 1.5); miniToggleStroke.Parent = miniToggleBtn
-
-local expandBtn = new("TextButton", {
-	AnchorPoint = Vector2.new(1, 0), Position = UDim2.new(1, -8, 0.5, -12), Size = UDim2.fromOffset(26, 24),
-	BackgroundColor3 = C.Raise, AutoButtonColor = false, Font = FONT_K, TextSize = 14,
-	TextColor3 = C.White, Text = "+", Visible = false, ZIndex = 10, Parent = card,
-}, { corner(4) })
-local expandStroke = stroke(C.Line, 0.2, 1.5); expandStroke.Parent = expandBtn
-
-local minBtn = new("TextButton", {
-	AnchorPoint = Vector2.new(1, 0), Position = UDim2.new(1, -8, 0, 8), Size = UDim2.fromOffset(24, 20),
-	BackgroundColor3 = C.Raise, AutoButtonColor = false, Font = FONT_B, TextSize = 14, TextColor3 = C.Dim, Text = "—", ZIndex = 10, Parent = card,
-}, { corner(4) })
-local minBtnStroke = stroke(C.Line, 0.5, 1); minBtnStroke.Parent = minBtn
-
-new("Frame", { Position = UDim2.fromOffset(0, 38), Size = UDim2.new(1, 0, 0, 1), BackgroundColor3 = C.Line, BackgroundTransparency = 0.5, BorderSizePixel = 0, Parent = card })
-
-local BTN_W, BTN_H = W - 32, 70
-local btn = new("TextButton", {
-	Position = UDim2.fromOffset(16, 52), Size = UDim2.fromOffset(BTN_W, BTN_H),
-	BackgroundColor3 = C.Raise, AutoButtonColor = false, Text = "", ClipsDescendants = true, Parent = card,
-}, { corner(14) })
-local btnStroke = stroke(C.Line, 0.2, 1.5); btnStroke.Parent = btn
-local btnScale = new("UIScale", { Parent = btn })
-
-local wash = new("Frame", {
-	AnchorPoint = Vector2.new(0.5, 0.5), Position = UDim2.fromScale(0.5, 0.5), Size = UDim2.fromScale(0, 1),
-	BackgroundColor3 = C.On, BackgroundTransparency = 0.85, BorderSizePixel = 0, Parent = btn,
-})
-local sweep = new("Frame", {
-	Position = UDim2.new(0, -80, 0, 0), Size = UDim2.fromOffset(80, BTN_H),
-	BackgroundColor3 = C.On, BackgroundTransparency = 0.85, BorderSizePixel = 0, Visible = false, Parent = btn,
-})
-local dotRing = new("Frame", {
-	AnchorPoint = Vector2.new(0.5, 0.5), Position = UDim2.fromOffset(34, BTN_H / 2), Size = UDim2.fromOffset(14, 14),
-	BackgroundTransparency = 1, Parent = btn,
-}, { round() })
-local ringStroke = stroke(C.On, 1, 2); ringStroke.Parent = dotRing
-local ringScale = new("UIScale", { Parent = dotRing })
-local dot = new("Frame", {
-	AnchorPoint = Vector2.new(0.5, 0.5), Position = UDim2.fromOffset(34, BTN_H / 2), Size = UDim2.fromOffset(12, 12),
-	BackgroundColor3 = C.Dim, BorderSizePixel = 0, Parent = btn,
-}, { round() })
-local stateText = label({
-	Text = "START", Font = FONT_K, TextSize = 22, TextColor3 = C.Text,
-	Position = UDim2.fromOffset(58, 12), Size = UDim2.new(1, -70, 0, 28), Parent = btn,
-})
-local subText = label({
-	Text = "", Font = FONT, TextSize = 11, TextColor3 = C.Dim,
-	Position = UDim2.fromOffset(58, 40), Size = UDim2.new(1, -70, 0, 16), Parent = btn,
-})
-
-local intensityLbl = label({ Text = "Lag Power", Font = FONT, TextSize = 12, TextColor3 = C.Sub, Position = UDim2.fromOffset(18, 130), Size = UDim2.new(0.5, 0, 0, 22), Parent = card })
-local intBox = new("TextBox", { Position = UDim2.fromOffset(16, 154), Size = UDim2.fromOffset(BTN_W, 30), BackgroundColor3 = C.Raise, BackgroundTransparency = 0.5, BorderSizePixel = 0, Text = tostring(cfg.Intensity), Font = FONT_B, TextSize = 14, TextColor3 = C.On, ClearTextOnFocus = false, Parent = card }, { corner(7) })
-stroke(C.Line, 0.5).Parent = intBox
-
-local keyLbl = label({ Text = "Keybind", Font = FONT, TextSize = 12, TextColor3 = C.Sub, Position = UDim2.fromOffset(18, 190), Size = UDim2.new(0.5, 0, 0, 26), Parent = card })
-local cap = new("TextButton", { AnchorPoint = Vector2.new(1, 0), Position = UDim2.new(1, -48, 0, 190), Size = UDim2.fromOffset(0, 26), AutomaticSize = Enum.AutomaticSize.X, BackgroundColor3 = C.Raise, BackgroundTransparency = 0.5, AutoButtonColor = false, Text = "", Parent = card }, { corner(7), new("UIPadding", { PaddingLeft = UDim.new(0, 12), PaddingRight = UDim.new(0, 12) }) })
-local capStroke = stroke(C.Line, 0.5); capStroke.Parent = cap
-local capText = label({ Text = cfg.Key, Font = FONT_B, TextSize = 12, TextColor3 = C.White, TextXAlignment = Enum.TextXAlignment.Center, Size = UDim2.new(0, 0, 1, -2), AutomaticSize = Enum.AutomaticSize.X, Parent = cap })
-
-local walkBox = new("Frame", { Name = "CFrameWalkBox", Position = UDim2.fromOffset(16, 224), Size = UDim2.fromOffset(BTN_W, 100), BackgroundColor3 = C.Raise, BackgroundTransparency = 0.5, BorderSizePixel = 0, Parent = card }, { corner(10) })
-stroke(C.Line, 0.5, 1).Parent = walkBox
-label({ Text = "LOX DUELS CFrame Walk", Font = FONT_B, TextSize = 12, TextColor3 = C.Sub, Position = UDim2.fromOffset(12, 6), Size = UDim2.new(1, -24, 0, 18), Parent = walkBox })
-local walkBtn = new("TextButton", { Position = UDim2.fromOffset(12, 62), Size = UDim2.new(1, -24, 0, 30), BackgroundColor3 = C.Raise, AutoButtonColor = false, Font = FONT_K, TextSize = 13, TextColor3 = C.White, Text = "WALK", Parent = walkBox }, { corner(7) })
-local walkBtnStroke = stroke(C.Line, 0.2, 1.2); walkBtnStroke.Parent = walkBtn
-local walking = false; local walkThread = nil
-walkBtn.MouseButton1Click:Connect(function()
-	walking = not walking
-	if walking then
-		walkBtn.TextColor3 = C.On; tween(walkBtnStroke, 0.2, { Color = C.On })
-		walkThread = task.spawn(function()
-			while walking do
-				local char = player.Character
-				local hrp  = char and char:FindFirstChild("HumanoidRootPart")
-				local hum  = char and char:FindFirstChildOfClass("Humanoid")
-				if hrp and hum and hum.MoveDirection.Magnitude > 0.1 then
-					pcall(function() hrp.CFrame = hrp.CFrame + hum.MoveDirection * cfg.WalkStuds end)
+local Players, RunService, UserInputService, TweenService, Lighting, HttpService, localPlayer, fn26, scale
+local tbl17, strikeIsGamepadInput, strikeIsBindableInput, tbl18, tbl19, tbl20, tbl21, tbl22, tbl23, strikeSpd
+local flag14, flag15, flag16, flag18, n31, v77, v78, v79
+local v80, v81, v82, vezyEnableInfJump, vezyDisableInfJump, fn27, fn28, v83, v84, v85
+local v86, v87, v88, v91, v92, v93
+local fn31, color
+do
+	local fn32, flag19, strikeDeviceScale, fn33, baseNormal, baseCarry, laggerSpeed, fovValue
+	do
+		do
+			local TextService
+			do
+				repeat
+					task.wait()
+				until game:IsLoaded()
+				Players = game:GetService("Players")
+				RunService = game:GetService("RunService")
+				UserInputService = game:GetService("UserInputService")
+				TweenService = game:GetService("TweenService")
+				TextService = game:GetService("TextService")
+				game:GetService("SoundService")
+				Lighting = game:GetService("Lighting")
+				HttpService = game:GetService("HttpService")
+				localPlayer = Players.LocalPlayer
+				_G._StrikeGen = (_G._StrikeGen or 0) + 1
+				do
+					local strikeGen = _G._StrikeGen
+					fn26 = function()
+						return _G._StrikeGen ~= strikeGen
+					end
 				end
-				task.wait(cfg.WalkDelay)
 			end
-		end)
-	else
-		walkBtn.TextColor3 = C.White; tween(walkBtnStroke, 0.2, { Color = C.Line })
-		if walkThread then pcall(task.cancel, walkThread); walkThread = nil end
-	end
-end)
-
-local Event
-do
-    local ok, net = pcall(function()
-        local pkgs = ReplicatedStorage:WaitForChild("Packages", 5)
-        return pkgs and pkgs:WaitForChild("Net", 5)
-    end)
-    if ok and net then Event = net:GetChildren()[6] end
-end
-
-local lagging = false; local lagThread
-local function startLagging()
-	if lagging or not Event then return end
-	lagging = true
-	local payload = table.create(cfg.Intensity, function() end)
-	lagThread = task.spawn(function()
-		while lagging do
-			for _ = 1, 3 do pcall(function() Event:FireServer(payload) end) end
-			task.wait(0.01)
+			for _, v94 in ipairs({
+				"_StrikeCompatibilityRuntime",
+				"_StrikeSpeedESPRuntime",
+				"_StrikeVisualESPRuntime",
+				"_StrikeAutoSpeedRuntime",
+				"_StrikeAntiRagdollRuntime",
+				"_StrikeAutoStealRuntime",
+				"_StrikeAnimPackRuntime",
+				"_StrikeBatAimbotRuntime",
+				"_StrikeTPBatRuntime",
+				"_StrikeDropRuntime",
+				"_StrikeTPDownRuntime",
+				"_StrikeGuardsRuntime",
+				"_StrikeAutoPathRuntime",
+				"_StrikeVisualRuntime",
+				"_StrikeAutoSaveRuntime",
+				"_StrikeAvatarESPRuntime",
+				"_StrikeRagdollCDRuntime",
+				"_StrikeCosmeticsRuntime",
+				"_StrikeWeaponSkinsRuntime",
+				"_StrikeSkinGalleryRuntime",
+				"_StrikeAntiTpEspRuntime",
+				"_StrikeLockEnemyRuntime",
+				"_StrikeCountersRuntime",
+			}) do
+				local v95 = _G[v94]
+				if type(v95) == "table" and type(v95.Destroy) == "function" then
+					pcall(v95.Destroy)
+				end
+			end
+			if _G._StrikeResetPanels then
+				pcall(_G._StrikeResetPanels)
+			end
+			do
+				local tbl24 = {}
+				pcall(function()
+					if type(gethui) == "function" then
+						tbl24[#tbl24 + 1] = gethui()
+					end
+				end)
+				pcall(function()
+					tbl24[#tbl24 + 1] = game:GetService("CoreGui")
+				end)
+				pcall(function()
+					tbl24[#tbl24 + 1] = localPlayer:FindFirstChild("PlayerGui")
+				end)
+				local tbl25 = {
+					StrikeHubGUI = true,
+					StrikeCustomIntro = true,
+					StrikeAvatarESP = true,
+					StrikePanel_duelLagger = true,
+					StrikePanel_pingLagger = true,
+					StrikePanel_speedBypass = true,
+					StrikePanel_antiAnti = true,
+					StrikeMobileButtons = true,
+					StrikeWordmarkBanner = true,
+					StrikeAvatarCatalog = true,
+					StrikeSpatialMusicUI = true,
+				}
+				for _, v94 in ipairs(tbl24) do
+					if v94 then
+						for _, child in ipairs(v94:GetChildren()) do
+							if tbl25[child.Name] or child.Name:sub(1, 11) == "StrikePanel" then
+								pcall(function()
+									child:Destroy()
+								end)
+							end
+						end
+					end
+				end
+			end
+			pcall(function()
+				local introBlur = Lighting:FindFirstChild("StrikeCustomIntroBlur")
+				if introBlur then
+					introBlur:Destroy()
+				end
+			end)
+			if _G._StrikeIntroCleanup then
+				pcall(_G._StrikeIntroCleanup)
+			end
+			if _G._StrikeStopIntroSong then
+				pcall(_G._StrikeStopIntroSong)
+			end
+			_G._StrikeIntroCleanup = nil
+			_G._StrikeIntroSound = nil
+			_G._StrikeIntroSongToken = (_G._StrikeIntroSongToken or 0) + 1
+			pcall(function()
+				_G._StrikeMusicCtrl = nil
+				local ss = game:GetService("SoundService")
+				for _, ch in ipairs(ss:GetChildren()) do
+					if ch:IsA("Sound") and (
+						ch.Name == "StrikeCompactMusicSound"
+						or ch.Name == "StrikeIntroMusic"
+						or ch.Name == "StrikeIntroPreview"
+						or ch:GetAttribute("StrikeIntroAudio") == true
+					) then
+						ch:Stop()
+						ch:Destroy()
+					end
+				end
+			end)
+			_G._StrikeNormalizeIntroSong = function(val)
+				if type(val) ~= "string" then
+					if type(val) == "number" then
+						val = "Song " .. tostring(math.floor(val))
+					else
+						return nil
+					end
+				end
+				local trimmed = val:match("^%s*(.-)%s*$") or ""
+				local lower = trimmed:lower()
+				if lower == "" then
+					return nil
+				end
+				if lower == "off" or lower == "none" then
+					return "None"
+				end
+				local introNum = lower:match("^intro%s*(%d+)$")
+				if introNum and tonumber(introNum) == 1 then
+					return "Song 1"
+				end
+				if lower == "viper" then
+					return "Song 1"
+				end
+				local num = lower:match("^song%s*(%d+)$") or lower:match("^(%d+)$")
+				if num then
+					local idx = tonumber(num)
+					if idx and idx >= 1 and idx <= 12 then
+						return "Song " .. tostring(idx)
+					end
+				end
+				return nil
+			end
+			_G._StrikeIntroSong = _G._StrikeNormalizeIntroSong(_G._StrikeIntroSong) or "Song 1"
+			pcall(function()
+				if isfile and readfile and isfile("StrikeHub_Auto.json") then
+					local data = HttpService:JSONDecode(readfile("StrikeHub_Auto.json"))
+					if type(data) == "table" and type(data.globals) == "table" then
+						if data.globals._StrikeIntroSong ~= nil then
+							local norm = _G._StrikeNormalizeIntroSong(data.globals._StrikeIntroSong)
+							if norm then
+								_G._StrikeIntroSong = norm
+							end
+						end
+						if type(data.globals._StrikeSkipIntro) == "boolean" then
+							_G._StrikeSkipIntro = data.globals._StrikeSkipIntro
+						end
+					end
+				end
+			end)
+			fn32 = function(arg, arg2, arg3)
+				local ok, result = pcall(function()
+					return TextService:GetTextSize(arg, arg2, arg3, Vector2.new(10000, 100)).X
+				end)
+				if ok and result and result > 0 then
+					return math.ceil(result)
+				end
+				return math.ceil(#arg * arg2 * 0.5) + 2
+			end
 		end
-	end)
-end
-local function stopLagging()
-	lagging = false
-	if lagThread then pcall(task.cancel, lagThread); lagThread = nil end
-end
-
-setActive = function(v)
-	active = v and true or false
-	activeSince = os.clock()
-	if active then
-		tween(wash, 0.3, { Size = UDim2.fromScale(1, 1) })
-		tween(btnStroke, 0.3, { Color = C.On })
-		dot.BackgroundColor3 = C.On; stateText.Text = "STOP"; miniToggleBtn.Text = "STOP"
-		startLagging()
-	else
-		tween(wash, 0.3, { Size = UDim2.fromScale(0, 1) })
-		tween(btnStroke, 0.3, { Color = C.Line })
-		dot.BackgroundColor3 = C.Dim; stateText.Text = "START"; miniToggleBtn.Text = "START"; subText.Text = ""
-		stopLagging()
+		do
+			local n32, n33
+			do
+				local currentCamera = workspace.CurrentCamera
+				currentCamera = currentCamera and currentCamera.ViewportSize or Vector2.new(1280, 720)
+				n32 = math.min(currentCamera.X, currentCamera.Y)
+				n33 = math.max(currentCamera.X, currentCamera.Y)
+			end
+			flag19 = UserInputService.TouchEnabled and not UserInputService.KeyboardEnabled
+			do
+				local flag20 = flag19 and (n32 >= 700 or n33 >= 1100)
+				strikeDeviceScale = 1
+				if flag19 then
+					strikeDeviceScale = flag20 and 0.7 or 0.8
+				end
+				_G._StrikeDeviceScale = strikeDeviceScale
+				fn33 = function(arg, arg2)
+					if flag19 and not flag20 then
+						return arg2
+					end
+					return arg
+				end
+			end
+		end
+		do
+			baseNormal = 60
+			baseCarry = 29
+			laggerSpeed = 50
+			fovValue = 100
+			scale = 0.85
+			_G._BASE_NORMAL = baseNormal
+			_G._BASE_CARRY = baseCarry
+			tbl17 = {
+				AutoBat = Enum.KeyCode.Unknown,
+				BatBypass = Enum.KeyCode.Unknown,
+				SpeedToggle = Enum.KeyCode.Unknown,
+				LaggerToggle = Enum.KeyCode.Unknown,
+				InfiniteJump = Enum.KeyCode.Unknown,
+				UIToggle = Enum.KeyCode.Unknown,
+				DropBrainrot = Enum.KeyCode.Unknown,
+				TPDown = Enum.KeyCode.Unknown,
+				TPBat = Enum.KeyCode.Unknown,
+				AntiDie = Enum.KeyCode.Unknown,
+				InstaReset = Enum.KeyCode.Unknown,
+				LaggerSpeed = Enum.KeyCode.Unknown,
+				DesyncSpeed = Enum.KeyCode.Unknown,
+				NormalSpeed = Enum.KeyCode.Unknown,
+				AutoLeft = Enum.KeyCode.Unknown,
+				AutoRight = Enum.KeyCode.Unknown,
+			}
+			do
+				local function fn34(arg)
+					return ({
+						AutoBat = "Aimbot",
+						BatBypass = "Bat Bypass",
+						SpeedToggle = "Carry Mode",
+						LaggerToggle = "Lagger Mode",
+						InfiniteJump = "Infinite Jump",
+						UIToggle = "UI Toggle",
+						DropBrainrot = "Drop Brainrot",
+						TPDown = "TP Down",
+						LaggerSpeed = "Lagger Speed",
+						DesyncSpeed = "Custom Speed",
+						NormalSpeed = "Normal Speed",
+						TPBat = "TP Bat",
+						AntiDie = "Anti Die",
+						InstaReset = "Insta Reset",
+						AutoLeft = "Auto Left",
+						AutoRight = "Auto Right",
+					})[arg] or arg
+				end
+				_G._AdaptKeybindConflict = function(arg, arg2)
+					if not arg or arg == Enum.KeyCode.Unknown then
+						return nil
+					end
+					for k, v94 in pairs(tbl17) do
+						if k ~= arg2 and v94 == arg then
+							return fn34(k)
+						end
+					end
+					local adaptAPKeybinds = _G._AdaptAPKeybinds
+					if type(adaptAPKeybinds) == "table" then
+						for k, adaptAPKeybind in pairs(adaptAPKeybinds) do
+							if k ~= arg2 and adaptAPKeybind == arg then
+								return fn34(k)
+							end
+						end
+					end
+					if arg2 ~= "InstaReset" and _G._StrikeInstaResetKey == arg.Name then
+						return fn34("InstaReset")
+					end
+					return nil
+				end
+			end
+		end
+		do
+			local tbl24 = {
+				[Enum.UserInputType.Gamepad1] = true,
+				[Enum.UserInputType.Gamepad2] = true,
+				[Enum.UserInputType.Gamepad3] = true,
+				[Enum.UserInputType.Gamepad4] = true,
+				[Enum.UserInputType.Gamepad5] = true,
+				[Enum.UserInputType.Gamepad6] = true,
+				[Enum.UserInputType.Gamepad7] = true,
+				[Enum.UserInputType.Gamepad8] = true,
+			}
+			strikeIsGamepadInput = function(arg)
+				return arg ~= nil and tbl24[arg.UserInputType] == true
+			end
+		end
+		strikeIsBindableInput = function(arg)
+			if arg == nil then
+				return false
+			end
+			return arg.UserInputType == Enum.UserInputType.Keyboard or strikeIsGamepadInput(arg)
+		end
+		_G._StrikeIsGamepadInput = strikeIsGamepadInput
+		_G._StrikeIsBindableInput = strikeIsBindableInput
+		do
+			local strikeGamepadLabels = {
+				ButtonA = "A (X)",
+				ButtonB = "B (O)",
+				ButtonX = "X (SQ)",
+				ButtonY = "Y (TRI)",
+				ButtonL1 = "LB (L1)",
+				ButtonR1 = "RB (R1)",
+				ButtonL2 = "LT (L2)",
+				ButtonR2 = "RT (R2)",
+				ButtonL3 = "LS (L3)",
+				ButtonR3 = "RS (R3)",
+				ButtonStart = "Start",
+				ButtonSelect = "Select",
+				DPadLeft = "D-Left",
+				DPadRight = "D-Right",
+				DPadUp = "D-Up",
+				DPadDown = "D-Down",
+				ButtonCross = "X (A)",
+				ButtonCircle = "O (B)",
+				ButtonSquare = "SQ (X)",
+				ButtonTriangle = "TRI (Y)",
+				Thumbstick1 = "LS",
+				Thumbstick2 = "RS",
+			}
+			_G._StrikeKeyName = function(arg)
+				if typeof(arg) ~= "EnumItem" or arg == Enum.KeyCode.Unknown then
+					return "None"
+				end
+				return strikeGamepadLabels[arg.Name] or arg.Name
+			end
+			_G._StrikeGamepadLabels = strikeGamepadLabels
+		end
+	end
+	local flag20, flag21, fastestSteal, flag22, flag23, tpAutoEnabled, str9, fn34, v94
+	local frame, v95, v96, v97
+	do
+		tbl18 = { AutoStealEnabled = false, StealRadius = 61, StealDuration = 1.3, TriggerRadius = 14, StealDelay = 0.25 }
+		tbl19 = { STEAL_RADIUS = 61, STEAL_DURATION = 1.3, TRIGGER_RADIUS = 14 }
+		tbl20 = {
+			AntiRagdoll = false,
+			AutoSteal = false,
+			InfiniteJump = false,
+			ShinyGraphics = false,
+			Optimizer = false,
+			Unwalk = false,
+			RemoveAccessories = false,
+		}
+		tbl21 = {}
+		tbl22 = { enabled = false, followMode = false }
+		tbl23 = {}
+		_G._StrikeKeyCaptureUntil = 0
+		_G._StrikeBeginKeyCapture = function()
+			_G._StrikeKeyCapture = true
+			local v98 = 1
+			_G._StrikeKeyCaptureUntil = tick() + v98
+		end
+		_G._StrikeEndKeyCapture = function()
+			_G._StrikeKeyCapture = false
+			_G._StrikeKeyCaptureUntil = tick() + 0.25
+		end
+		_G._StrikeKeyCaptureActive = function()
+			local flag25 = _G._StrikeKeyCapture == true
+			local flag26
+			if flag25 then
+				flag26 = flag25
+			else
+				flag26 = (tonumber(_G._StrikeKeyCaptureUntil) or 0) > tick()
+			end
+			return flag26
+		end
+		strikeSpd = { family = "normal", carry = false }
+		_G._StrikeSpd = strikeSpd
+		strikeSpd.Refresh = function() end
+		strikeSpd.Method = function()
+			return _G._StrikeSpeedMethod == "V2" and "V2" or "V1"
+		end
+		local strikeSpeedMethodKeys = {
+			"NormalSpeed_Normal",
+			"NormalSpeed_Carry",
+			"LaggerSpeed_Normal",
+			"LaggerSpeed_Carry",
+			"DesyncSpeed_Normal",
+			"DesyncSpeed_Carry",
+		}
+		local strikeSpeedDefaults = {
+			NormalSpeed_Normal = 60,
+			NormalSpeed_Carry = 29,
+			LaggerSpeed_Normal = 50,
+			LaggerSpeed_Carry = 25,
+			DesyncSpeed_Normal = 65,
+			DesyncSpeed_Carry = 33,
+		}
+		local function strikeEnsureSpeedByMethod()
+			_G._StrikeSpeedByMethod = _G._StrikeSpeedByMethod or {}
+			for _, m in ipairs({ "V1", "V2" }) do
+				if type(_G._StrikeSpeedByMethod[m]) ~= "table" then
+					_G._StrikeSpeedByMethod[m] = {}
+				end
+				for _, k in ipairs(strikeSpeedMethodKeys) do
+					local savedVal = tonumber(_G[k .. "_" .. m])
+					if savedVal ~= nil then
+						_G._StrikeSpeedByMethod[m][k] = savedVal
+					elseif tonumber(_G._StrikeSpeedByMethod[m][k]) == nil then
+						_G._StrikeSpeedByMethod[m][k] = strikeSpeedDefaults[k]
+					end
+					_G[k .. "_" .. m] = _G._StrikeSpeedByMethod[m][k]
+				end
+			end
+			return _G._StrikeSpeedByMethod
+		end
+		strikeSpd.SyncFromMethod = function(method)
+			local m = (method == "V2") and "V2" or "V1"
+			local store = strikeEnsureSpeedByMethod()
+			local profile = store[m]
+			for _, k in ipairs(strikeSpeedMethodKeys) do
+				_G[k] = tonumber(profile[k]) or strikeSpeedDefaults[k]
+			end
+			if type(_G._StrikeRefreshSpeedInputs) == "function" then
+				pcall(_G._StrikeRefreshSpeedInputs)
+			end
+		end
+		strikeSpd.SetMethodValue = function(key, val)
+			local m = strikeSpd.Method()
+			local store = strikeEnsureSpeedByMethod()
+			store[m][key] = val
+			_G[key .. "_" .. m] = val
+			_G[key] = val
+		end
+		strikeSpd.LoadSavedMethodTables = function()
+			strikeEnsureSpeedByMethod()
+			strikeSpd.SyncFromMethod(strikeSpd.Method())
+		end
+		strikeSpd.ResetMethodTables = function()
+			_G._StrikeSpeedByMethod = { V1 = {}, V2 = {} }
+			for _, m in ipairs({ "V1", "V2" }) do
+				for _, k in ipairs(strikeSpeedMethodKeys) do
+					_G._StrikeSpeedByMethod[m][k] = strikeSpeedDefaults[k]
+					_G[k .. "_" .. m] = strikeSpeedDefaults[k]
+				end
+			end
+			strikeSpd.SyncFromMethod(strikeSpd.Method())
+		end
+		strikeSpd.Values = function()
+			if strikeSpd.family == "lagger" then
+				return tonumber(_G.LaggerSpeed_Normal) or 50, tonumber(_G.LaggerSpeed_Carry) or 25
+			end
+			if strikeSpd.family == "custom" then
+				return tonumber(_G.DesyncSpeed_Normal) or 65, tonumber(_G.DesyncSpeed_Carry) or 33
+			end
+			return tonumber(_G.NormalSpeed_Normal) or 60, tonumber(_G.NormalSpeed_Carry) or 29
+		end
+		strikeSpd.SetProfile = function(arg, arg2)
+			if arg == "desync" then
+				arg = "custom"
+			end
+			strikeSpd.family = (arg == "lagger" or arg == "custom") and arg or "normal"
+			strikeSpd.carry = arg2 and true or false
+			local character = localPlayer and localPlayer.Character
+			local humanoid = character and character:FindFirstChildOfClass("Humanoid")
+			character = character and character:FindFirstChild("HumanoidRootPart")
+			if humanoid then
+				humanoid.PlatformStand = false
+				humanoid.AutoRotate = true
+			end
+			if character then
+				character.AssemblyAngularVelocity = Vector3.zero
+			end
+			strikeSpd.Refresh()
+			if _G.KRIXSaveNow then
+				pcall(_G.KRIXSaveNow)
+			end
+		end
+		strikeSpd.Carry = function()
+			_G._StrikeCarryUserOverride = true
+			if strikeSpd.Method() == "V2" then
+				return strikeSpd.SetProfile(strikeSpd.family, not strikeSpd.carry)
+			end
+			if strikeSpd.family ~= "normal" then
+				return strikeSpd.SetProfile("normal", true)
+			end
+			return strikeSpd.SetProfile("normal", not strikeSpd.carry)
+		end
+		strikeSpd.Family = function(arg)
+			_G._StrikeCarryUserOverride = true
+			if strikeSpd.Method() == "V2" then
+				if strikeSpd.family == arg then
+					return strikeSpd.SetProfile("normal", false)
+				end
+				return strikeSpd.SetProfile(arg, false)
+			end
+			if strikeSpd.family ~= arg then
+				return strikeSpd.SetProfile(arg, strikeSpd.carry)
+			end
+			return strikeSpd.SetProfile(arg, not strikeSpd.carry)
+		end
+		strikeSpd.Lagger = function() return strikeSpd.Family("lagger") end
+		strikeSpd.Custom = function() return strikeSpd.Family("custom") end
+		strikeSpd.Normal = function()
+			_G._StrikeCarryUserOverride = true
+			if strikeSpd.Method() == "V2" then
+				return strikeSpd.SetProfile(strikeSpd.family, not strikeSpd.carry)
+			end
+			if strikeSpd.family ~= "normal" then
+				return strikeSpd.SetProfile("normal", strikeSpd.carry)
+			end
+			return strikeSpd.SetProfile("normal", not strikeSpd.carry)
+		end
+		strikeSpd.Button = function(arg, arg2)
+			_G._StrikeCarryUserOverride = true
+			if arg == "desync" then arg = "custom" end
+			arg2 = arg2 and true or false
+			local flag25 = strikeSpd.family == arg and strikeSpd.carry == arg2
+			if flag25 then flag25 = not (arg == "normal" and not arg2) end
+			if flag25 then return strikeSpd.SetProfile("normal", false) end
+			return strikeSpd.SetProfile(arg, arg2)
+		end
+		_G._StrikeSetSpeedProfile = strikeSpd.SetProfile
+		_G._StrikeToggleCarry = strikeSpd.Carry
+		_G._StrikeToggleLagger = strikeSpd.Lagger
+		_G._StrikeToggleCustom = strikeSpd.Custom
+		_G._StrikeToggleDesync = strikeSpd.Custom
+		_G._StrikeToggleNormal = strikeSpd.Normal
+		_G._StrikeSpeedButton = strikeSpd.Button
+		flag14, flag15, flag20, flag16, flag21, flag18, fastestSteal, flag22, flag23 = false, true, false, false, false, false, false, false, false
+		_G._StrikeGetSpeed = function()
+			local strikeGetAimbotSpeed = _G._StrikeGetAimbotSpeed and _G._StrikeGetAimbotSpeed()
+			if strikeGetAimbotSpeed then return strikeGetAimbotSpeed end
+			local v98, v99 = strikeSpd.Values()
+			return strikeSpd.carry and v99 or v98
+		end
+		_G._StrikeAutoPathActive = function() return false end
+		tpAutoEnabled, str9, n31, fn34, v77, v94, frame, v95, v96, v78 = false, "Manuel", 0.1, nil, nil, nil, nil, nil, nil, nil
+		do
+			local function vezyStartBatAimbot() end
+			v79, v80, v81, v82, vezyEnableInfJump, vezyDisableInfJump, fn27, fn28, v83, v84, v85, v86, v87, v88, v91, v97, v92, v93 =
+				vezyStartBatAimbot, vezyStartBatAimbot, vezyStartBatAimbot, vezyStartBatAimbot, vezyStartBatAimbot, vezyStartBatAimbot,
+				vezyStartBatAimbot, vezyStartBatAimbot, vezyStartBatAimbot, vezyStartBatAimbot, vezyStartBatAimbot, vezyStartBatAimbot,
+				vezyStartBatAimbot, vezyStartBatAimbot, vezyStartBatAimbot, vezyStartBatAimbot, vezyStartBatAimbot, vezyStartBatAimbot
+			_G.VezyStartBatAimbot, _G.VezyStopBatAimbot, _G.VezyStartBatAimbotDispatch, _G.VezyEnableInfJump, _G.VezyDisableInfJump,
+			_G.VezyEnableFOV, _G.VezyDisableFOV, _G.VezyEnableCustomFont, _G.VezyDisableCustomFont, _G.VezyApplyCustomSky,
+			_G._StrikeEnableStretchRez, _G._StrikeDisableStretchRez, _G._StrikeApplyDesync, _G._StrikeRunTPDown,
+			_G.StrikeEmergencyUnlock, _G.VezySetupRagdollTimer =
+				vezyStartBatAimbot, vezyStartBatAimbot, vezyStartBatAimbot, vezyStartBatAimbot, vezyStartBatAimbot,
+				vezyStartBatAimbot, vezyStartBatAimbot, vezyStartBatAimbot, vezyStartBatAimbot, vezyStartBatAimbot,
+				vezyStartBatAimbot, vezyStartBatAimbot, vezyStartBatAimbot, vezyStartBatAimbot, vezyStartBatAimbot, vezyStartBatAimbot
+			_G._VezyBatAimbotSpeed, _G._VezyBatAimbotSpeedLagger, _G._VezyBatAimbotMode = 60, 40, "V1"
+			if _G._StrikeAntiDie == nil then _G._StrikeAntiDie = true end
+			_G._VezyBatAimbotOn = false
+			if _G._VezyAutoSwingEnabled == nil then _G._VezyAutoSwingEnabled = true end
+			_G._StrikeBatBypassOn = false
+			_G._StrikeBatBypassMode = _G._StrikeBatBypassMode or "V1"
+			_G._StrikeBatBypassSpeed = tonumber(_G._StrikeBatBypassSpeed) or 60
+			_G._StrikeBatBypassHitDist = tonumber(_G._StrikeBatBypassHitDist) or 13
+			_G._VezyCustomFOV, _G._StrikeStretchAmount, _G._VezyStretchFOV, _G._VezyCustomSkyMode = 70, 0, 120, "None"
+			_G._VezyJumpMode, _G._VezyRotateLockRange, _G._StrikeDropType = "Hold", 50, "Jump Drop"
+			_G._StrikeRagdollMode, _G._StrikeAutoStealMode = "V2", "V1"
+			_G._StrikeChupaStealRadius = tonumber(_G._StrikeChupaStealRadius) or 61
+			_G._StrikeChupaTriggerRadius = tonumber(_G._StrikeChupaTriggerRadius) or 14
+			_G._StrikeSpeedMethod = _G._StrikeSpeedMethod == "V2" and "V2" or "V1"
+			_G._StrikeMirrorTPDown, _G._StrikeAutoTPDownEnabled, _G._StrikeAutoTPDownHeightTrigger = true, false, 20
+			_G._StrikeSwordSkin = "Off"
+			_G._StrikeMobileBtnScale = math.clamp(tonumber(_G._StrikeMobileBtnScale) or 1, 0.7, 2)
+			_G._StrikeInstaResetKey = nil
+			_G.NormalSpeed_Normal, _G.NormalSpeed_Carry = 60, 29
+			_G.LaggerSpeed_Normal, _G.LaggerSpeed_Carry = 50, 25
+			_G.DesyncSpeed_Normal, _G.DesyncSpeed_Carry = 65, 33
+			strikeSpd.ResetMethodTables()
+			_G.NormalSpeedActive, _G.LaggerSpeedActive, _G.DesyncSpeedActive = false, false, false
+			fn31 = function() end
+			_G.KRIXSaveNow, _G.KRIXSaveNowInstant, _G.VezyResetAllToDefaults, _G.VezySaveUserConfigs, _G.VezyLoadUserConfigs =
+				vezyStartBatAimbot, vezyStartBatAimbot, vezyStartBatAimbot, vezyStartBatAimbot, vezyStartBatAimbot
+		end
+	end
+	color = Color3.fromRGB(0, 140, 255)
+	do
+		local function fn35()
+			local color2, color3, color4, color5, color6, color7, screenGui, frame2, frame3
+			do
+				local color8 = Color3.fromRGB(10, 14, 22)
+				color2 = Color3.fromRGB(14, 22, 36)
+				color3 = Color3.fromRGB(13, 19, 30)
+				color4 = Color3.fromRGB(20, 32, 50)
+				color = Color3.fromRGB(0, 140, 255)
+				color5 = Color3.fromRGB(36, 68, 106)
+				color6 = Color3.fromRGB(235, 245, 255)
+				color7 = Color3.fromRGB(140, 185, 225)
+				local function strikeMountOnTop(arg, displayOrder)
+					arg.ResetOnSpawn = false
+					arg.DisplayOrder = displayOrder or 1000000
+					arg.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+					pcall(function() arg.OnTopOfCoreBlur = true end)
+					pcall(function() if type(gethui) == "function" then arg.Parent = gethui() end end)
+					if not arg.Parent then pcall(function() arg.Parent = game:GetService("CoreGui") end) end
+					if not arg.Parent then arg.Parent = localPlayer:WaitForChild("PlayerGui") end
+					return arg
+				end
+				_G._StrikeMountOnTop = strikeMountOnTop
+				screenGui = Instance.new("ScreenGui")
+				screenGui.Name = "StrikeHubGUI"
+				strikeMountOnTop(screenGui, 1000000)
+				frame2 = Instance.new("Frame", screenGui)
+				frame2.Name = "Outer"
+				frame2.Size = UDim2.new(0, 320, 0, 470)
+				frame2.Position = UDim2.new(0, 20, 0, 110)
+				frame2.BackgroundTransparency = 1
+				frame2.BorderSizePixel = 0
+				frame2.Active = true
+				frame2.ClipsDescendants = false
+				frame2.Visible = false
+				_G.StrikeOuterRef = frame2
+				frame3 = Instance.new("Frame", frame2)
+				frame3.Name = "Inner"
+				frame3.Size = UDim2.new(1, 0, 1, 0)
+				frame3.AnchorPoint = Vector2.new(0.5, 0.5)
+				frame3.Position = UDim2.new(0.5, 0, 0.5, 0)
+				frame3.BackgroundColor3 = color8
+			end
+			frame3.BackgroundTransparency = 1
+			frame3.BorderSizePixel = 0
+			frame3.ClipsDescendants = true
+			frame3.ZIndex = 1
+			Instance.new("UICorner", frame3).CornerRadius = UDim.new(0, 22)
+			local innerBorder = Instance.new("UIStroke", frame3)
+			innerBorder.Color = Color3.fromRGB(0, 140, 255)
+			innerBorder.Thickness = 1
+			innerBorder.Transparency = 0.25
+			local flag25, textButton, strikeSetHubVisible
+			do
+				local uiScale = Instance.new("UIScale", frame3)
+				uiScale.Name = "PanelPop"
+				uiScale.Scale = 1
+				local n32 = 0
+				flag25 = false
+				textButton = nil
+				strikeSetHubVisible = function(arg)
+					n32 += 1
+					local v98 = n32
+					arg = arg and true or false
+					flag25 = arg
+					if textButton and textButton.Parent then
+						textButton.TextColor3 = _G._StrikeAccent or color
+						textButton.Visible = not arg
+					end
+					if arg then
+						frame2.Visible = true
+						uiScale.Scale = 0.92
+						TweenService:Create(uiScale, TweenInfo.new(0.26, Enum.EasingStyle.Back, Enum.EasingDirection.Out), { Scale = 1 }):Play()
+					else
+						TweenService:Create(uiScale, TweenInfo.new(0.13, Enum.EasingStyle.Quad, Enum.EasingDirection.In), { Scale = 0.92 }):Play()
+						task.delay(0.13, function()
+							if v98 == n32 then frame2.Visible = false end
+						end)
+					end
+				end
+			end
+			_G._StrikeSetHubVisible = strikeSetHubVisible
+			_G._StrikeHubShown = function() return flag25 end
+			_G._VezyBgOpacity = _G._VezyBgOpacity or 1
+			_G._VezyBtnOpacity = _G._VezyBtnOpacity or 0.5
+			_G._VezyBgImageId = _G._VezyBgImageId or ""
+			do
+				local frame4 = Instance.new("Frame", frame3)
+				frame4.Name = "BgGradient"
+				frame4.Size = UDim2.new(1, 0, 1, 0)
+				frame4.BackgroundColor3 = Color3.fromRGB(10, 14, 22)
+				frame4.BorderSizePixel = 0
+				frame4.ZIndex = 0
+				Instance.new("UICorner", frame4).CornerRadius = UDim.new(0, 22)
+				local uiGradient = Instance.new("UIGradient", frame4)
+				uiGradient.Color = ColorSequence.new({
+					ColorSequenceKeypoint.new(0, Color3.fromRGB(10, 18, 34)),
+					ColorSequenceKeypoint.new(0.5, Color3.fromRGB(10, 14, 22)),
+					ColorSequenceKeypoint.new(1, Color3.fromRGB(14, 28, 52)),
+				})
+				uiGradient.Rotation = 135
+			end
+			local imageLabel = Instance.new("ImageLabel", frame3)
+			imageLabel.Name = "BackgroundImage"
+			imageLabel.Size = UDim2.new(1, 0, 1, 0)
+			imageLabel.Position = UDim2.new(0, 0, 0, 0)
+			imageLabel.BackgroundColor3 = Color3.fromRGB(10, 18, 34)
+			imageLabel.BackgroundTransparency = 1
+			imageLabel.Image = ""
+			imageLabel.ImageColor3 = Color3.fromRGB(255, 255, 255)
+			imageLabel.ScaleType = Enum.ScaleType.Stretch
+			imageLabel.ImageTransparency = 1 - _G._VezyBgOpacity
+			imageLabel.Visible = false
+			imageLabel.ZIndex = 2
+			Instance.new("UICorner", imageLabel).CornerRadius = UDim.new(0, 24)
+			_G._VezyBgImageRef = imageLabel
+			_G._StrikeBgTextureCache = _G._StrikeBgTextureCache or {}
+			_G._StrikeBgTexturePending = _G._StrikeBgTexturePending or {}
+			_G._StrikeApplyBgFocusRect = function(imgObj, bgId, isSquareThumb)
+				if typeof(imgObj) ~= "Instance" or not (imgObj:IsA("ImageLabel") or imgObj:IsA("ImageButton")) then return end
+				local cleanId = tostring(bgId or ""):match("(%d+)") or ""
+				local isPortraitMain = (not isSquareThumb) and (imgObj == _G._VezyBgImageRef)
+				imgObj.ImageRectOffset = Vector2.new(0, 0)
+				imgObj.ImageRectSize = Vector2.new(0, 0)
+				if cleanId == "85695271150518" then
+					imgObj.ScaleType = Enum.ScaleType.Crop
+				elseif isPortraitMain then
+					imgObj.ScaleType = Enum.ScaleType.Stretch
+				end
+				if cleanId == "" then
+					pcall(function() imgObj:SetAttribute("StrikeBgAssetId", "") end)
+					return
+				end
+				pcall(function() imgObj:SetAttribute("StrikeBgAssetId", cleanId) end)
+				local cachedTex = _G._StrikeBgTextureCache[cleanId]
+				if type(cachedTex) == "string" and cachedTex ~= "" then
+					if imgObj.Image ~= cachedTex then imgObj.Image = cachedTex end
+					return
+				elseif cachedTex == false then
+					return
+				end
+				local pending = _G._StrikeBgTexturePending[cleanId]
+				if pending then pending[#pending + 1] = imgObj; return end
+				_G._StrikeBgTexturePending[cleanId] = { imgObj }
+				task.spawn(function()
+					local resolvedTex = nil
+					local ok, objs = pcall(function() return game:GetObjects("rbxassetid://" .. cleanId) end)
+					if ok and type(objs) == "table" then
+						for _, obj in ipairs(objs) do
+							if (obj:IsA("Decal") or obj:IsA("Texture")) and obj.Texture ~= "" then resolvedTex = obj.Texture
+							elseif (obj:IsA("ImageLabel") or obj:IsA("ImageButton")) and obj.Image ~= "" then resolvedTex = obj.Image end
+							pcall(function() obj:Destroy() end)
+							if resolvedTex then break end
+						end
+					end
+					if not resolvedTex then
+						local ok2, model = pcall(function() return game:GetService("InsertService"):LoadAsset(tonumber(cleanId)) end)
+						if ok2 and model then
+							for _, desc in ipairs(model:GetDescendants()) do
+								if (desc:IsA("Decal") or desc:IsA("Texture")) and desc.Texture ~= "" then resolvedTex = desc.Texture; break end
+							end
+							pcall(function() model:Destroy() end)
+						end
+					end
+					local waiters = _G._StrikeBgTexturePending[cleanId]
+					_G._StrikeBgTexturePending[cleanId] = nil
+					if resolvedTex and resolvedTex ~= "" then
+						_G._StrikeBgTextureCache[cleanId] = resolvedTex
+						if type(waiters) == "table" then
+							for _, targetImg in ipairs(waiters) do
+								if typeof(targetImg) == "Instance" and targetImg.Parent then
+									local okAttr, currentAttr = pcall(function() return targetImg:GetAttribute("StrikeBgAssetId") end)
+									if (not okAttr) or currentAttr == cleanId then targetImg.Image = resolvedTex end
+								end
+							end
+						end
+					else
+						_G._StrikeBgTextureCache[cleanId] = false
+					end
+				end)
+			end
+			_G.VezySetBgOpacity = function(arg)
+				local vezyBgOpacity = math.clamp(arg, 0, 1)
+				_G._VezyBgOpacity = vezyBgOpacity
+				if _G._VezyBgImageRef then _G._VezyBgImageRef.ImageTransparency = 1 - vezyBgOpacity end
+				if type(_G._StrikeRefreshPanelBackgrounds) == "function" then pcall(_G._StrikeRefreshPanelBackgrounds) end
+			end
+			_G.VezySetBgImage = function(arg)
+				if not _G._VezyBgImageRef then warn("[LOX] No _VezyBgImageRef"); return end
+				if arg == nil or arg == "" then
+					_G._VezyBgImageRef.Visible = false
+					_G._VezyBgImageRef.Image = ""
+					_G._VezyBgImageId = ""
+					if type(_G._StrikeApplyBgFocusRect) == "function" then pcall(_G._StrikeApplyBgFocusRect, _G._VezyBgImageRef, "", false) end
+					if type(_G._StrikeRefreshPanelBackgrounds) == "function" then pcall(_G._StrikeRefreshPanelBackgrounds) end
+					if type(_G._StrikeSyncAccentToBg) == "function" then pcall(_G._StrikeSyncAccentToBg) end
+					print("[LOX] BG image cleared")
+					return
+				end
+				local vezyBgImageId = tostring(arg):gsub("rbxassetid://", ""):gsub("rbxasset://", ""):gsub("%s+", "")
+				if vezyBgImageId == "" or not tonumber(vezyBgImageId) then _G._VezyBgImageRef.Visible = false; return end
+				_G._VezyBgImageId = vezyBgImageId
+				_G._VezyBgImageRef.Image = "rbxthumb://type=Asset&id=" .. vezyBgImageId .. "&w=420&h=420"
+				if type(_G._StrikeApplyBgFocusRect) == "function" then pcall(_G._StrikeApplyBgFocusRect, _G._VezyBgImageRef, vezyBgImageId, false) end
+				_G._VezyBgImageRef.Visible = true
+				_G._VezyBgImageRef.ImageTransparency = 1 - math.clamp(tonumber(_G._VezyBgOpacity) or 1, 0, 1)
+				if type(_G._StrikeRefreshPanelBackgrounds) == "function" then pcall(_G._StrikeRefreshPanelBackgrounds) end
+				if type(_G._StrikeSyncAccentToBg) == "function" then pcall(_G._StrikeSyncAccentToBg) end
+				print("[LOX] BG image set: " .. vezyBgImageId)
+			end
+			do
+				local tbl24 = {}
+				local tbl25 = {
+					BackgroundImage = true, BgBacking = true, BgTint = true, BgGradient = true,
+					SliderKnob = true, SkySwatch = true, SkyOffBtn = true, StrikeResetActionBtn = true,
+					StrikeSpeedSpine = true, StrikeSpeedChip = true, StrikeSpeedChipBar = true,
+				}
+				local tbl26 = {}
+				_G._VezyBtnColor = _G._VezyBtnColor or Color3.fromRGB(16, 26, 44)
+				_G.VezySetBtnOpacity = function(arg)
+					local vezyBtnOpacity = math.clamp(arg or 1, 0, 1)
+					_G._VezyBtnOpacity = vezyBtnOpacity
+					if not frame3 then return end
+					for _, descendant in ipairs(frame3:GetDescendants()) do
+						local flag26 = not tbl25[descendant.Name]
+						if flag26 then flag26 = descendant:IsA("Frame") or descendant:IsA("TextButton") or descendant:IsA("ImageButton") end
+						if flag26 then
+							if tbl24[descendant] == nil then tbl24[descendant] = descendant.BackgroundTransparency end
+							local v98 = tbl24[descendant]
+							if v98 < 0.95 then descendant.BackgroundTransparency = v98 + (1 - v98) * (1 - vezyBtnOpacity) end
+						end
+					end
+				end
+				_G.VezySetBtnColor = function(vezyBtnColor)
+					_G._VezyBtnColor = vezyBtnColor
+					if not frame3 then return end
+					for _, descendant in ipairs(frame3:GetDescendants()) do
+						if not tbl25[descendant.Name] and descendant:IsA("Frame") and not descendant:IsA("ScrollingFrame") and descendant.Parent ~= frame3 then
+							if tbl26[descendant] == nil then tbl26[descendant] = descendant.BackgroundColor3 end
+							local v98 = tbl26[descendant]
+							if (v98.R + v98.G + v98.B) / 3 < 0.25 then descendant.BackgroundColor3 = vezyBtnColor end
+						end
+					end
+				end
+			end
+			do
+				local flag26, position, position2 = false, nil, nil
+				frame2.InputBegan:Connect(function(input)
+					if _G._StrikeUILocked then flag26 = false; return end
+					if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+						flag26 = true; position = input.Position; position2 = frame2.Position
+						input.Changed:Connect(function() if input.UserInputState == Enum.UserInputState.End then flag26 = false end end)
+					end
+				end)
+				UserInputService.InputChanged:Connect(function(input)
+					if _G._StrikeUILocked then flag26 = false; return end
+					if flag26 and (input.UserInputType == Enum.UserInputType.MouseMovement or input.UserInputType == Enum.UserInputType.Touch) then
+						local n32 = input.Position - position
+						frame2.Position = UDim2.new(position2.X.Scale, position2.X.Offset + n32.X, position2.Y.Scale, position2.Y.Offset + n32.Y)
+					end
+				end)
+			end
+			local v98 = fn33(62, 54)
+			local tbl24, instance
+			do
+				local frame4 = Instance.new("Frame", frame3)
+				frame4.Size = UDim2.new(1, 0, 0, v98)
+				frame4.Position = UDim2.new(0, 0, 0, 0)
+				frame4.BackgroundTransparency = 1
+				frame4.BorderSizePixel = 0
+				frame4.ZIndex = 5
+				local instance2 = Instance.new("Frame", frame3)
+				instance2.Name = "HeaderSeparator"
+				instance2.Visible = false
+				instance2.Size = UDim2.new(1, -28, 0, 1)
+				instance2.Position = UDim2.new(0, 14, 0, v98)
+				instance2.BackgroundTransparency = 1
+				local headerTitle = Instance.new("TextLabel", frame4)
+				headerTitle.Name = "StrikeTitle"
+				headerTitle.AnchorPoint = Vector2.new(0.5, 0.5)
+				headerTitle.Size = UDim2.new(1, -86, 0, fn33(58, 50))
+				headerTitle.Position = UDim2.new(0.5, -4, 0.5, 0)
+				headerTitle.BackgroundTransparency = 1
+				headerTitle.BorderSizePixel = 0
+				headerTitle.Text = "LOX"
+				headerTitle.Font = Enum.Font.GothamBlack
+				headerTitle.TextSize = fn33(28, 24)
+				headerTitle.TextColor3 = typeof(_G._StrikeAccent) == "Color3" and _G._StrikeAccent or color or Color3.fromRGB(0, 140, 255)
+				headerTitle.ZIndex = 7
+				tbl24 = { headerTitle }
+				instance = Instance.new("TextButton", frame4)
+				instance.Size = UDim2.new(0, 28, 0, 28)
+				instance.Position = UDim2.new(1, -40, 0.5, -14)
+				instance.BackgroundColor3 = Color3.fromRGB(16, 26, 44)
+				instance.BorderSizePixel = 0
+				instance.AutoButtonColor = false
+				instance.Text = "-"
+				instance.TextColor3 = Color3.fromRGB(220, 240, 255)
+				instance.Font = Enum.Font.GothamBlack
+				instance.TextSize = 18
+				instance.ZIndex = 6
+				Instance.new("UICorner", instance).CornerRadius = UDim.new(0, 10)
+				local closeStroke = Instance.new("UIStroke", instance)
+				closeStroke.Color = Color3.fromRGB(0, 140, 255)
+				closeStroke.Thickness = 1
+				local instance4 = Instance.new("TextButton", frame4)
+				instance4.Name = "HdrLock"
+				instance4.Visible = false
+				instance4.Size = UDim2.new(0, 28, 0, 28)
+				instance4.Position = UDim2.new(1, -80, 0.5, -14)
+				instance4.BackgroundColor3 = Color3.fromRGB(16, 26, 44)
+				instance4.BorderSizePixel = 0
+				instance4.AutoButtonColor = false
+				instance4.Text = ""
+				instance4.ZIndex = 6
+				_G._StrikeRefreshHdrLockIcon = function()
+					if instance4 and instance4.Parent then
+						instance4.Text = _G._StrikeUILocked == true and utf8.char(128274) or utf8.char(128275)
+					end
+				end
+				_G._StrikeRefreshHdrLockIcon()
+			end
+			local createFrame, fn36, fn37, fn38, fn39, fn40, adaptMakeDropdown, fn41, fn42, v99
+			local fn43, tbl25, v100, fn44, createFrame2, fn45, fn46, fn47, Steal, Movement
+			local v101, Visual, Settings, v102, v103, v104, v105, v106, v107, v108
+			local v109, v110
+			local strikeAccentToggles = {}
+			_G._StrikeAccentToggles = strikeAccentToggles
+			local strikeAccentDropdowns = {}
+			_G._StrikeAccentDropdowns = strikeAccentDropdowns
+			local function strikeIsNeutralWhite(acc)
+				if typeof(acc) ~= "Color3" then return true end
+				local maxC = math.max(acc.R, acc.G, acc.B)
+				local minC = math.min(acc.R, acc.G, acc.B)
+				local lum = (acc.R + acc.G + acc.B) / 3
+				return lum > 0.85 and (maxC - minC) < 0.08
+			end
+			local function strikeGetToggleColors(acc)
+				local c = typeof(acc) == "Color3" and acc or (typeof(_G._StrikeAccent) == "Color3" and _G._StrikeAccent) or color
+				if typeof(c) ~= "Color3" or strikeIsNeutralWhite(c) then
+					return Color3.fromRGB(0, 120, 235), Color3.fromRGB(90, 190, 255)
+				end
+				return c:Lerp(Color3.fromRGB(10, 20, 38), 0.16), c:Lerp(Color3.fromRGB(255, 255, 255), 0.28)
+			end
+			do
+				local scrollingFrame = Instance.new("ScrollingFrame", frame3)
+				scrollingFrame.Name = "BottomTabBar"
+				scrollingFrame.Visible = true
+				scrollingFrame.Size = UDim2.new(1, -12, 0, 34)
+				scrollingFrame.Position = UDim2.new(0, 6, 1, -37)
+				scrollingFrame.BackgroundTransparency = 1
+				scrollingFrame.BorderSizePixel = 0
+				scrollingFrame.ZIndex = 6
+				scrollingFrame.ScrollBarThickness = 0
+				scrollingFrame.ScrollingDirection = Enum.ScrollingDirection.X
+				scrollingFrame.AutomaticCanvasSize = Enum.AutomaticSize.X
+				scrollingFrame.CanvasSize = UDim2.new(0, 0, 0, 0)
+				scrollingFrame.ClipsDescendants = true
+				scrollingFrame.ElasticBehavior = Enum.ElasticBehavior.Never
+				local frame4 = Instance.new("Frame", frame3)
+				frame4.Name = "BottomDivider"
+				frame4.Visible = true
+				frame4.Size = UDim2.new(1, -24, 0, 1)
+				frame4.Position = UDim2.new(0, 12, 1, -40)
+				frame4.BackgroundColor3 = Color3.fromRGB(0, 140, 255)
+				frame4.BackgroundTransparency = 0.12
+				frame4.BorderSizePixel = 0
+				frame4.ZIndex = 6
+				pcall(function() frame4:SetAttribute("StrikeAccentDivider", true) end)
+				local tbl27, tbl28, str10 = {}, {}, "Speed"
+				local uiListLayout = Instance.new("UIListLayout", scrollingFrame)
+				uiListLayout.FillDirection = Enum.FillDirection.Horizontal
+				uiListLayout.HorizontalAlignment = Enum.HorizontalAlignment.Center
+				uiListLayout.VerticalAlignment = Enum.VerticalAlignment.Center
+				uiListLayout.SortOrder = Enum.SortOrder.LayoutOrder
+				uiListLayout.Padding = UDim.new(0, 4)
+				local function fn48(text, layoutOrder)
+					local tabFontSize = fn33(10, 9)
+					local pillWidth = math.max(fn33(54, 46), fn32(text, tabFontSize, Enum.Font.GothamBold) + fn33(12, 10))
+					local instance2 = Instance.new("TextButton", scrollingFrame)
+					instance2.Size = UDim2.new(0, pillWidth, 0, 26)
+					instance2.BackgroundColor3 = Color3.fromRGB(14, 22, 36)
+					instance2.BorderSizePixel = 0
+					instance2.Text = ""
+					instance2.AutoButtonColor = false
+					instance2.LayoutOrder = layoutOrder
+					instance2.ZIndex = 7
+					Instance.new("UICorner", instance2).CornerRadius = UDim.new(0, 8)
+					local tabStroke = Instance.new("UIStroke", instance2)
+					tabStroke.Name = "TabStroke"
+					tabStroke.Color = Color3.fromRGB(0, 110, 210)
+					tabStroke.Thickness = 1
+					local instance3 = Instance.new("TextLabel", instance2)
+					instance3.Size = UDim2.new(1, -4, 1, 0)
+					instance3.Position = UDim2.new(0, 2, 0, 0)
+					instance3.BackgroundTransparency = 1
+					instance3.Text = text
+					instance3.TextColor3 = Color3.fromRGB(140, 195, 245)
+					instance3.Font = Enum.Font.GothamBold
+					instance3.TextSize = tabFontSize
+					instance3.ZIndex = 8
+					instance3.Name = "Label"
+					tbl27[text] = instance2
+					return instance2
+				end
+				local function strikeGetTabStyle(isSel)
+					local acc = typeof(_G._StrikeAccent) == "Color3" and _G._StrikeAccent or color
+					if not isSel then
+						return Color3.fromRGB(14, 22, 36), Color3.fromRGB(0, 110, 210), Color3.fromRGB(140, 195, 245)
+					end
+					return Color3.fromRGB(18, 46, 86):Lerp(acc, 0.22), acc:Lerp(Color3.fromRGB(255, 255, 255), 0.18), Color3.fromRGB(255, 255, 255)
+				end
+				_G._StrikeRepaintTabs = function()
+					for k, v116 in pairs(tbl27) do
+						local label = v116:FindFirstChild("Label")
+						local stroke = v116:FindFirstChild("TabStroke")
+						local bgCol, strokeCol, txtCol = strikeGetTabStyle(k == str10)
+						v116.BackgroundColor3 = bgCol
+						if stroke then stroke.Color = strokeCol end
+						if label then label.TextColor3 = txtCol end
+					end
+				end
+				local scrollingFrame2 = Instance.new("ScrollingFrame", frame3)
+				scrollingFrame2.Size = UDim2.new(1, 0, 1, -v98 - 43)
+				scrollingFrame2.Position = UDim2.new(0, 0, 0, v98)
+				scrollingFrame2.BackgroundTransparency = 1
+				scrollingFrame2.BorderSizePixel = 0
+				scrollingFrame2.ClipsDescendants = true
+				scrollingFrame2.ZIndex = 3
+				scrollingFrame2.ScrollBarThickness = 2
+				scrollingFrame2.ScrollBarImageColor3 = Color3.fromRGB(0, 140, 255)
+				scrollingFrame2.ScrollBarImageTransparency = 0.25
+				pcall(function() scrollingFrame2:SetAttribute("StrikeAccentScroll", true) end)
+				scrollingFrame2.AutomaticCanvasSize = Enum.AutomaticSize.Y
+				scrollingFrame2.CanvasSize = UDim2.new(0, 0, 0, 0)
+				local uiListLayout2 = Instance.new("UIListLayout", scrollingFrame2)
+				uiListLayout2.SortOrder = Enum.SortOrder.LayoutOrder
+				uiListLayout2.HorizontalAlignment = Enum.HorizontalAlignment.Center
+				local n32 = 0
+				local function fn49(arg)
+					n32 += 1
+					local instance2 = Instance.new("Frame", scrollingFrame2)
+					instance2.Name = "Page_" .. arg
+					instance2.Size = UDim2.new(1, 0, 0, 0)
+					instance2.AutomaticSize = Enum.AutomaticSize.Y
+					instance2.BackgroundTransparency = 1
+					instance2.Visible = (arg == str10)
+					instance2.LayoutOrder = n32 * 10 + 1
+					local uiListLayout3 = Instance.new("UIListLayout", instance2)
+					uiListLayout3.Padding = UDim.new(0, 5)
+					uiListLayout3.SortOrder = Enum.SortOrder.LayoutOrder
+					local uiPadding3 = Instance.new("UIPadding", instance2)
+					uiPadding3.PaddingLeft = UDim.new(0, 10)
+					uiPadding3.PaddingRight = UDim.new(0, 10)
+					tbl28[arg] = instance2
+					return instance2
+				end
+				local function fn50(arg)
+					arg = arg or str10 or "Speed"
+					str10 = arg
+					for k, v116 in pairs(tbl28) do v116.Visible = (k == arg) end
+					scrollingFrame2.CanvasPosition = Vector2.new(0, 0)
+					_G._StrikeRepaintTabs()
+				end
+				createFrame = function(arg, arg2, layoutOrder)
+					local frame6 = Instance.new("Frame", arg)
+					frame6.Size = UDim2.new(1, 0, 0, 20)
+					frame6.BackgroundTransparency = 1
+					frame6.LayoutOrder = layoutOrder or 1
+					local textLabel = Instance.new("TextLabel", frame6)
+					textLabel.Size = UDim2.new(1, 0, 0, 14)
+					textLabel.Position = UDim2.new(0, 2, 0, 4)
+					textLabel.BackgroundTransparency = 1
+					textLabel.Text = arg2:upper()
+					textLabel.TextColor3 = Color3.fromRGB(90, 175, 255)
+					textLabel.Font = Enum.Font.GothamBold
+					textLabel.TextSize = fn33(10, 9)
+					textLabel.TextXAlignment = Enum.TextXAlignment.Left
+					return frame6
+				end
+				fn36 = function(arg, arg2)
+					if not arg or not arg2 then return end
+					local uiScale = arg:FindFirstChild("PressPop") or Instance.new("UIScale", arg)
+					uiScale.Name = "PressPop"
+					arg2.MouseButton1Down:Connect(function() TweenService:Create(uiScale, TweenInfo.new(0.08), { Scale = 0.98 }):Play() end)
+					local function fn51() TweenService:Create(uiScale, TweenInfo.new(0.2), { Scale = 1 }):Play() end
+					arg2.MouseButton1Up:Connect(fn51); arg2.MouseLeave:Connect(fn51)
+				end
+				fn37 = function(arg, layoutOrder)
+					local frame6 = Instance.new("Frame", arg)
+					frame6.Size = UDim2.new(1, 0, 0, fn33(34, 30))
+					frame6.BackgroundColor3 = color3
+					frame6.LayoutOrder = layoutOrder or 1
+					Instance.new("UICorner", frame6).CornerRadius = UDim.new(0, 10)
+					local uiStroke = Instance.new("UIStroke", frame6)
+					uiStroke.Color = Color3.fromRGB(0, 110, 210)
+					uiStroke.Thickness = 1
+					uiStroke.Transparency = 0.35
+					return frame6, uiStroke
+				end
+				fn38 = function(arg, text)
+					local textLabel = Instance.new("TextLabel", arg)
+					textLabel.Size = UDim2.new(0.54, 0, 0, 16)
+					textLabel.Position = UDim2.new(0, 11, 0.5, -8)
+					textLabel.BackgroundTransparency = 1
+					textLabel.Text = text
+					textLabel.TextColor3 = color6
+					textLabel.Font = Enum.Font.GothamBold
+					textLabel.TextSize = fn33(11, 10)
+					textLabel.TextXAlignment = Enum.TextXAlignment.Left
+					return textLabel
+				end
+				fn39 = function(arg)
+					local st = arg:FindFirstChildOfClass("UIStroke") or Instance.new("UIStroke", arg)
+					st.ApplyStrokeMode = Enum.ApplyStrokeMode.Border
+					st.Thickness = 1
+					st.Color = Color3.fromRGB(0, 140, 255)
+					st.Transparency = 0.25
+				end
+				fn40 = function(arg, arg2)
+					local baseBg = arg.BackgroundColor3
+					local baseTxt = arg2 and arg2.TextColor3
+					local function setHover(on)
+						local acc = _G._StrikeAccent or color
+						TweenService:Create(arg, TweenInfo.new(0.14), { BackgroundColor3 = on and acc or baseBg }):Play()
+						if arg2 then arg2.TextColor3 = on and Color3.fromRGB(255, 255, 255) or baseTxt end
+					end
+					arg.MouseEnter:Connect(function() setHover(true) end)
+					arg.MouseLeave:Connect(function() if not arg:GetAttribute("Held") and not arg:GetAttribute("Open") then setHover(false) end end)
+					return setHover
+				end
+				Movement = fn49("Combat")
+				local Combat = Instance.new("Frame"); Combat.Visible = false
+				Steal = fn49("Steal")
+				local Speed = fn49("Speed")
+				Visual = fn49("Visual")
+				v101 = Speed
+				Settings = fn49("Settings")
+				for _, tabName in ipairs({ "Speed", "Steal", "Combat", "Visual", "Settings" }) do
+					local b = fn48(tabName, #tbl27 + 1)
+					b.MouseButton1Click:Connect(function() fn50(tabName) end)
+				end
+				_G._StrikeRepaintTabs()
+				v100, tbl25 = nil, {}
+				v99 = fn33(38, 34)
+				local v117, v118 = fn33(20, 18), fn33(16, 14)
+				fn43 = function(arg, arg2)
+					local isOn = arg2 and true or false
+					local trackOn, strokeOn = strikeGetToggleColors()
+					local trackOff = Color3.fromRGB(24, 38, 60)
+					local frame6 = Instance.new("Frame", arg)
+					frame6.Size = UDim2.new(0, v99, 0, v117)
+					frame6.Position = UDim2.new(1, -(v99 + 10), 0.5, -v117 / 2)
+					frame6.BackgroundColor3 = isOn and trackOn or trackOff
+					Instance.new("UICorner", frame6).CornerRadius = UDim.new(1, 0)
+					local uiStroke = Instance.new("UIStroke", frame6)
+					uiStroke.Color = isOn and strokeOn or Color3.fromRGB(0, 110, 210)
+					uiStroke.Thickness = 1
+					local knob = Instance.new("Frame", frame6)
+					knob.Size = UDim2.new(0, v118, 0, v118)
+					knob.Position = isOn and UDim2.new(0, v99 - v118 - 2, 0.5, -v118 / 2) or UDim2.new(0, 2, 0.5, -v118 / 2)
+					knob.BackgroundColor3 = Color3.fromRGB(255, 255, 255)
+					Instance.new("UICorner", knob).CornerRadius = UDim.new(1, 0)
+					strikeAccentToggles[#strikeAccentToggles + 1] = { frame = frame6, stroke = uiStroke, getOn = function() return isOn end }
+					return function(nextOn)
+						isOn = nextOn and true or false
+						local curOn, curStrokeOn = strikeGetToggleColors()
+						frame6.BackgroundColor3 = isOn and curOn or trackOff
+						uiStroke.Color = isOn and curStrokeOn or Color3.fromRGB(0, 110, 210)
+						knob.Position = isOn and UDim2.new(0, v99 - v118 - 2, 0.5, -v118 / 2) or UDim2.new(0, 2, 0.5, -v118 / 2)
+					end
+				end
+				fn44 = function(arg, layoutOrder, text, keybind, storeKey, initVal, cb)
+					local row = fn37(arg, layoutOrder)
+					fn38(row, text)
+					local setter = fn43(row, initVal)
+					local state = initVal or false
+					local btn = Instance.new("TextButton", row)
+					btn.Size = UDim2.new(1, 0, 1, 0)
+					btn.BackgroundTransparency = 1
+					btn.Text = ""
+					btn.MouseButton1Click:Connect(function()
+						state = not state
+						if storeKey then tbl20[storeKey] = state end
+						setter(state)
+						if cb then pcall(cb, state) end
+					end)
+					if storeKey then tbl21[storeKey] = setter end
+					return setter, row
+				end
+				createFrame2 = function(arg, layoutOrder, text)
+					local row = fn37(arg, layoutOrder)
+					fn38(row, text)
+					return row
+				end
+				fn45 = function(arg, layoutOrder, text, key, w)
+					local row = fn37(arg, layoutOrder)
+					fn38(row, text)
+					local pill = Instance.new("TextButton", row)
+					pill.Size = UDim2.new(0, w or 76, 0, 24)
+					pill.Position = UDim2.new(1, -(w or 76) - 10, 0.5, -12)
+					pill.BackgroundColor3 = color2
+					pill.Text = tbl17[key] and tbl17[key] ~= Enum.KeyCode.Unknown and _G._StrikeKeyName(tbl17[key]) or "None"
+					pill.TextColor3 = color6
+					pill.Font = Enum.Font.GothamBold
+					pill.TextSize = 11
+					Instance.new("UICorner", pill).CornerRadius = UDim.new(0, 8)
+					fn39(pill)
+					return row
+				end
+				fn46 = function(arg, layoutOrder, text, initVal, cb)
+					local row = fn37(arg, layoutOrder)
+					fn38(row, text)
+					local box = Instance.new("TextBox", row)
+					box.Size = UDim2.new(0, 56, 0, 24)
+					box.Position = UDim2.new(1, -66, 0.5, -12)
+					box.BackgroundColor3 = color2
+					box.Text = tostring(initVal)
+					box.TextColor3 = color6
+					box.Font = Enum.Font.GothamBold
+					box.TextSize = 11
+					Instance.new("UICorner", box).CornerRadius = UDim.new(0, 8)
+					fn39(box)
+					box.FocusLost:Connect(function() if cb then cb(box.Text, box) end end)
+					return box, row
+				end
+				fn47 = function(arg, layoutOrder, text, cur, list, cb)
+					local row = fn37(arg, layoutOrder)
+					fn38(row, text)
+					local idx = table.find(list, cur) or 1
+					local pill = Instance.new("TextButton", row)
+					pill.Size = UDim2.new(0, 100, 0, 24)
+					pill.Position = UDim2.new(1, -110, 0.5, -12)
+					pill.BackgroundColor3 = color2
+					pill.Text = tostring(list[idx])
+					pill.TextColor3 = color6
+					pill.Font = Enum.Font.GothamBold
+					pill.TextSize = 10
+					Instance.new("UICorner", pill).CornerRadius = UDim.new(0, 8)
+					fn39(pill)
+					pill.MouseButton1Click:Connect(function()
+						idx = (idx % #list) + 1
+						pill.Text = tostring(list[idx])
+						if cb then cb(list[idx]) end
+					end)
+					return pill
+				end
+				createFrame(Speed, "SPEED CONFIGURATION", 8)
+				fn44(Speed, 10, "Normal Speed", "NormalSpeed", "NormalSpeed", false, function(on) _G.NormalSpeedActive = on end)
+				fn44(Speed, 12, "Lagger Speed", "LaggerSpeed", "LaggerSpeed", false, function(on) _G.LaggerSpeedActive = on end)
+				fn44(Speed, 16, "Auto Speed", "", nil, false, function(on) _G._StrikeAutoSpeedOn = on end)
+				createFrame(Movement, "DISPLACEMENT", 1)
+				fn44(Movement, 10, "Infinite Jump", "InfiniteJump", "InfiniteJump", false, function(on) tbl20.InfiniteJump = on end)
+				fn44(Movement, 12, "Anti Ragdoll", "", "AntiRagdoll", false, function(on) tbl20.AntiRagdoll = on end)
+				fn44(Movement, 15, "Bat Bypass", "BatBypass", "BatBypass", false, function(on) _G._StrikeBatBypassOn = on end)
+				createFrame(Movement, "AIMBOT", 20)
+				fn44(Movement, 21, "Aimbot", "AutoBat", "AutoBat", false, function(on) _G._VezyBatAimbotOn = on end)
+				createFrame(Movement, "TP BAT", 30)
+				fn44(Movement, 31, "TP Bat", "TPBat", "TPBat", false, function(on) _G._StrikeTPBatOn = on end)
+				createFrame(Steal, "AUTO STEAL", 1)
+				fn44(Steal, 10, "Auto Steal", "", "AutoSteal", false, function(on) tbl20.AutoSteal = on end)
+				createFrame(Visual, "VISUAL", 20)
+				fn44(Visual, 32, "ESP", "", "ESPMain", false, function(on) _G._StrikeESPOn = on end)
+				createFrame(Settings, "INTERFACE", 3)
+				fn44(Settings, 4, "Lock UI", "", "LockUI", false, function(on) _G._StrikeUILocked = on end)
+				fn47(Settings, 5, "Intro Song", _G._StrikeIntroSong, { "None", "Song 1", "Song 2", "Song 3" }, function(s) _G._StrikeIntroSong = s end)
+			end
+			do
+				local v116 = fn33(152, 134)
+				local v117 = fn33(44, 38)
+				textButton = Instance.new("TextButton", screenGui)
+				textButton.Name = "StrikeReopen"
+				textButton.Size = UDim2.new(0, v116, 0, v117)
+			end
+			textButton.AnchorPoint = Vector2.new(0.5, 0)
+			textButton.Position = UDim2.new(0, 144, 0, 8)
+			textButton.BackgroundColor3 = Color3.fromRGB(10, 18, 34)
+			textButton.BackgroundTransparency = 0
+			textButton.BorderSizePixel = 0
+			textButton.AutoButtonColor = false
+			textButton.Text = "LOX"
+			textButton.TextColor3 = typeof(_G._StrikeAccent) == "Color3" and _G._StrikeAccent or color or Color3.fromRGB(0, 140, 255)
+			textButton.Font = Enum.Font.GothamBlack
+			textButton.TextSize = fn33(16, 14)
+			textButton.Active = true
+			textButton.Visible = false
+			textButton.ZIndex = 40
+			Instance.new("UICorner", textButton).CornerRadius = UDim.new(0, fn33(16, 14))
+			local reopenStroke = Instance.new("UIStroke", textButton)
+			reopenStroke.Color = Color3.fromRGB(0, 140, 255)
+			reopenStroke.Thickness = 1.2
+			textButton.MouseButton1Click:Connect(function()
+				if textButton:GetAttribute("_Moved") then return end
+				strikeSetHubVisible(true)
+			end)
+			instance.MouseButton1Click:Connect(function()
+				strikeSetHubVisible(false)
+			end)
+			_G._StrikeSetMinimized = function(arg) strikeSetHubVisible(not arg) end
+			local frame4 = Instance.new("Frame", screenGui)
+			frame4.Name = "StealBar"
+			frame4:SetAttribute("StrikeStealBarFill", true)
+			frame4.Size = UDim2.new(0, fn33(450, 376), 0, fn33(62, 54))
+			frame4.AnchorPoint = Vector2.new(0.5, 1)
+			frame4.Position = UDim2.new(0.5, 0, 1, -24)
+			frame4.BackgroundColor3 = Color3.fromRGB(10, 18, 34)
+			frame4.BorderSizePixel = 0
+			frame4.ZIndex = 50
+			Instance.new("UICorner", frame4).CornerRadius = UDim.new(1, 0)
+			local barStroke = Instance.new("UIStroke", frame4)
+			barStroke.Color = Color3.fromRGB(0, 140, 255)
+			barStroke.Thickness = 1.2
+			local frame6 = Instance.new("Frame", frame4)
+			frame6.Name = "StealBarTrack"
+			frame6.Size = UDim2.new(0.68, -6, 1, -6)
+			frame6.Position = UDim2.new(0, 3, 0, 3)
+			frame6.BackgroundColor3 = Color3.fromRGB(8, 14, 26)
+			frame6.ZIndex = 51
+			Instance.new("UICorner", frame6).CornerRadius = UDim.new(1, 0)
+			frame = Instance.new("Frame", frame6)
+			frame.Name = "Fill"
+			frame:SetAttribute("StrikeStealBarFill", true)
+			frame.Size = UDim2.fromScale(0, 1)
+			frame.BackgroundColor3 = Color3.fromRGB(0, 140, 255)
+			frame.ZIndex = 52
+			local stealTitleLabel = Instance.new("TextLabel", frame6)
+			stealTitleLabel.Size = UDim2.new(0, 130, 1, 0)
+			stealTitleLabel.Position = UDim2.new(0, 22, 0, 0)
+			stealTitleLabel.BackgroundTransparency = 1
+			stealTitleLabel.Text = "LOX STEAL"
+			stealTitleLabel.TextColor3 = Color3.fromRGB(220, 240, 255)
+			stealTitleLabel.Font = Enum.Font.GothamBlack
+			stealTitleLabel.TextSize = fn33(13, 11)
+			stealTitleLabel.TextXAlignment = Enum.TextXAlignment.Left
+			stealTitleLabel.ZIndex = 55
+			local textLabel = Instance.new("TextLabel", frame6)
+			textLabel.Size = UDim2.new(0, 62, 1, 0)
+			textLabel.Position = UDim2.new(1, -82, 0, 0)
+			textLabel.BackgroundTransparency = 1
+			textLabel.Text = "0%"
+			textLabel.TextColor3 = Color3.fromRGB(115, 200, 255)
+			textLabel.Font = Enum.Font.GothamBlack
+			textLabel.TextSize = fn33(14, 12)
+			textLabel.ZIndex = 55
+			local statsLbl = Instance.new("TextLabel", frame4)
+			statsLbl.Size = UDim2.new(0.32, -10, 1, 0)
+			statsLbl.Position = UDim2.new(0.68, 4, 0, 0)
+			statsLbl.BackgroundTransparency = 1
+			statsLbl.Text = "FPS 60 PING 0ms"
+			statsLbl.TextColor3 = Color3.fromRGB(160, 210, 255)
+			statsLbl.Font = Enum.Font.GothamBold
+			statsLbl.TextSize = fn33(11, 10)
+			statsLbl.ZIndex = 54
+			_G.StealBar = {
+				SetProgress = function(arg)
+					local n32 = math.clamp(tonumber(arg) or 0, 0, 1)
+					frame.Size = UDim2.fromScale(n32, 1)
+					frame.BackgroundColor3 = _G._StrikeAccent or Color3.fromRGB(0, 140, 255)
+					textLabel.Text = math.floor(n32 * 100 + 0.5) .. "%"
+				end,
+				SetState = function() end,
+				Reset = function()
+					frame.Size = UDim2.fromScale(0, 1)
+					textLabel.Text = "0%"
+				end,
+			}
+			strikeSetHubVisible(true)
+			print("LOX loaded")
+		end
+		fn35()
 	end
 end
-
-btn.MouseButton1Click:Connect(function() setActive(not active) end)
-miniToggleBtn.MouseButton1Click:Connect(function() setActive(not active) end)
-
-_G.LoudPacketLagger = {
-	On = function(fn) table.insert(hooks, fn) end,
-	Get = function() return active end,
-	Set = function(v) setActive(v) end,
-}
+do
+	local function fn32()
+		local flag19 = false
+		local function fn33(arg) flag19 = arg and true or false end
+		local y = Enum.KeyCode.Y
+		local udim2 = UDim2.new(0, 20, 1, -195)
+		local function fn34()
+			pcall(function()
+				local tbl24 = {}
+				for k, v95 in pairs({
+					hotkey = y.Name,
+					winX = udim2.X.Offset,
+					winY = udim2.Y.Offset,
+					winXS = udim2.X.Scale,
+					winYS = udim2.Y.Scale,
+				}) do
+					table.insert(tbl24, "\"" .. k .. "\":" .. (type(v95) == "string" and "\"" .. v95 .. "\"" or tostring(v95)))
+				end
+				if type(writefile) == "function" then
+					writefile("LOXDesync_settings.json", "{" .. table.concat(tbl24, ",") .. "}")
+				end
+			end)
+		end
+		_G._LOXDesyncSave = fn34
+		_G._LOXDesyncSetEnabled = fn33
+	end
+	pcall(fn32)
 end
--- ===================== LOX DUELS BLUE INTRO =====================
-local __LOX_NO_INTRO = false
-pcall(function()
-    if isfile and readfile and isfile("LOX_DUELS_NoIntro.txt") then
-        __LOX_NO_INTRO = (readfile("LOX_DUELS_NoIntro.txt") == "1")
-    end
-end)
-
-if not __LOX_NO_INTRO then
-    local TweenService = game:GetService("TweenService")
-    local CoreGui = game:GetService("CoreGui")
-    local SoundService = game:GetService("SoundService")
-    local UserInputService = game:GetService("UserInputService")
-    local Players = game:GetService("Players")
-
-    local HOLD_TO_SKIP = 1
-    local INTRO_DURATION = 6.35
-    local SONG_URL = "https://files.catbox.moe/4inuat.mp3"
-    local SONG_FILE = "LOX_DUELS_Intro_Song.mp3"
-    local __introSongReady = false
-
-    -- Blue Theme Colors
-    local BLUE_NEON_LIGHT = Color3.fromRGB(130, 210, 255)
-    local BLUE_NEON_MID = Color3.fromRGB(0, 150, 255)
-    local BLUE_NEON_DEEP = Color3.fromRGB(0, 50, 140)
-    local BLUE_GLOW = Color3.fromRGB(80, 190, 255)
-
-    pcall(function()
-        local old = CoreGui:FindFirstChild("LOX_DUELS_Intro")
-        if old then old:Destroy() end
-    end)
-    pcall(function()
-        local pg = Players.LocalPlayer and Players.LocalPlayer:FindFirstChild("PlayerGui")
-        local old = pg and pg:FindFirstChild("LOX_DUELS_Intro")
-        if old then old:Destroy() end
-    end)
-
-    local intro = Instance.new("ScreenGui")
-    intro.Name = "LOX_DUELS_Intro"
-    intro.IgnoreGuiInset = true
-    intro.ResetOnSpawn = false
-    intro.DisplayOrder = 999999
-    intro.ZIndexBehavior = Enum.ZIndexBehavior.Global
-    if not pcall(function() intro.Parent = CoreGui end) or not intro.Parent then
-        intro.Parent = Players.LocalPlayer:WaitForChild("PlayerGui")
-    end
-
-    local bg = Instance.new("Frame")
-    bg.Size = UDim2.fromScale(1, 1)
-    bg.BackgroundColor3 = Color3.fromRGB(2, 6, 16)
-    bg.BorderSizePixel = 0
-    bg.Parent = intro
-
-    local bgGrad = Instance.new("UIGradient", bg)
-    bgGrad.Rotation = 90
-    bgGrad.Color = ColorSequence.new({
-        ColorSequenceKeypoint.new(0.00, Color3.fromRGB(2, 6, 16)),
-        ColorSequenceKeypoint.new(0.48, Color3.fromRGB(4, 18, 45)),
-        ColorSequenceKeypoint.new(0.52, Color3.fromRGB(6, 28, 70)),
-        ColorSequenceKeypoint.new(1.00, Color3.fromRGB(2, 6, 16))
-    })
-
-    local center = Instance.new("Frame")
-    center.AnchorPoint = Vector2.new(0.5, 0.5)
-    center.Position = UDim2.fromScale(0.5, 0.5)
-    center.Size = UDim2.new(0.88, 0, 0, 240)
-    center.BackgroundTransparency = 1
-    center.Parent = intro
-
-    local topLine = Instance.new("Frame")
-    topLine.AnchorPoint = Vector2.new(0.5, 0.5)
-    topLine.Position = UDim2.new(0.5, 0, 0.18, 0)
-    topLine.Size = UDim2.fromOffset(0, 1)
-    topLine.BackgroundColor3 = BLUE_NEON_MID
-    topLine.BorderSizePixel = 0
-    topLine.Parent = center
-
-    local function makeCenterText(name, text, sizeY, font, color, z)
-        local t = Instance.new("TextLabel")
-        t.Name = name
-        t.AnchorPoint = Vector2.new(0.5, 0.5)
-        t.Position = UDim2.fromScale(0.5, 0.49)
-        t.Size = UDim2.new(0.92, 0, 0, sizeY)
-        t.BackgroundTransparency = 1
-        t.Text = text
-        t.Font = font
-        t.TextScaled = true
-        t.TextColor3 = color
-        t.TextTransparency = 1
-        t.TextStrokeColor3 = Color3.fromRGB(0, 20, 60)
-        t.TextStrokeTransparency = 1
-        t.ZIndex = z or 10
-        t.Parent = center
-        return t
-    end
-
-    local symbolGlow = makeCenterText("SymbolGlow", "THE BEST DUEL ?", 88, Enum.Font.GothamBlack, BLUE_NEON_MID, 9)
-    local symbol = makeCenterText("Symbol", "THE BEST DUEL ?", 82, Enum.Font.GothamBlack, BLUE_NEON_LIGHT, 11)
-    local symbolScale = Instance.new("UIScale", symbol); symbolScale.Scale = 0.72
-
-    local noGlow = makeCenterText("NoGlow", "YES ✅️", 102, Enum.Font.GothamBlack, BLUE_NEON_MID, 12)
-    local noText = makeCenterText("NoText", "YES ✅️", 96, Enum.Font.GothamBlack, Color3.fromRGB(220, 242, 255), 13)
-    local noScale = Instance.new("UIScale", noText); noScale.Scale = 1.22
-
-    -- اسمك في الإنتروا: LOX DUELS
-    local sureGlow = makeCenterText("SureGlow", "LOX DUELS", 90, Enum.Font.GothamBlack, BLUE_NEON_MID, 14)
-    local sure = makeCenterText("Sure", "LOX DUELS", 86, Enum.Font.GothamBlack, Color3.fromRGB(255, 255, 255), 16)
-    sure.Position = UDim2.new(0.5, 0, 0.46, 24)
-    sureGlow.Position = UDim2.new(0.5, 0, 0.46, 24)
-
-    local sureGrad = Instance.new("UIGradient", sure)
-    sureGrad.Color = ColorSequence.new({
-        ColorSequenceKeypoint.new(0.00, Color3.fromRGB(0, 90, 220)),
-        ColorSequenceKeypoint.new(0.50, Color3.fromRGB(160, 230, 255)),
-        ColorSequenceKeypoint.new(1.00, Color3.fromRGB(0, 140, 255))
-    })
-    local sureScale = Instance.new("UIScale", sure); sureScale.Scale = 0.90
-
-    local link = Instance.new("TextLabel")
-    link.AnchorPoint = Vector2.new(0.5, 0.5)
-    link.Position = UDim2.new(0.5, 0, 0.71, 18)
-    link.Size = UDim2.new(0.72, 0, 0, 28)
-    link.BackgroundTransparency = 1
-    link.Text = "LOX DUELS OFFICIAL"
-    link.Font = Enum.Font.GothamMedium
-    link.TextScaled = true
-    link.TextColor3 = BLUE_NEON_LIGHT
-    link.TextTransparency = 1
-    link.ZIndex = 16
-    link.Parent = center
-
-    local under = Instance.new("Frame")
-    under.AnchorPoint = Vector2.new(0.5, 0.5)
-    under.Position = UDim2.new(0.5, 0, 0.62, 13)
-    under.Size = UDim2.fromOffset(0, 2)
-    under.BackgroundColor3 = BLUE_NEON_MID
-    under.BorderSizePixel = 0
-    under.ZIndex = 15
-    under.Parent = center
-    local overlay = Instance.new("Frame")
-    overlay.Size = UDim2.fromScale(1, 1)
-    overlay.BackgroundColor3 = Color3.fromRGB(2, 6, 16)
-    overlay.BackgroundTransparency = 1
-    overlay.BorderSizePixel = 0
-    overlay.ZIndex = 100
-    overlay.Parent = intro
-
-    local sound = Instance.new("Sound")
-    sound.Name = "LOXDUELSIntroMusic"
-    sound.Volume = 0.68
-    sound.Parent = SoundService
-
-    task.spawn(function()
-        pcall(function()
-            local asset = getcustomasset or getsynasset
-            if type(asset) ~= "function" or type(writefile) ~= "function" then return end
-            if not (isfile and isfile(SONG_FILE)) then
-                local ok, body = pcall(function() return game:HttpGet(SONG_URL) end)
-                if ok and type(body) == "string" and #body > 0 then writefile(SONG_FILE, body) end
-            end
-            local ok, id = pcall(asset, SONG_FILE)
-            if ok and id then sound.SoundId = id end
-        end)
-        __introSongReady = true
-    end)
-
-    local finished = false
-    local introDone = false
-    local function cleanup()
-        pcall(function() sound:Stop(); sound:Destroy() end)
-        pcall(function() intro:Destroy() end)
-        introDone = true
-    end
-    local function finishIntro(fast)
-        if finished then return end
-        finished = true
-        local d = fast and 0.14 or 0.34
-        pcall(function() TweenService:Create(overlay, TweenInfo.new(d), { BackgroundTransparency = 0 }):Play() end)
-        pcall(function() TweenService:Create(sound, TweenInfo.new(d), { Volume = 0 }):Play() end)
-        task.delay(d + 0.04, cleanup)
-    end
-
-    local skipButton = Instance.new("TextButton")
-    skipButton.Name = "SkipButton"
-    skipButton.AnchorPoint = Vector2.new(1, 0)
-    skipButton.Position = UDim2.new(1, -16, 0, 18)
-    skipButton.Size = UDim2.fromOffset(88, 38)
-    skipButton.BackgroundColor3 = Color3.fromRGB(6, 20, 48)
-    skipButton.Text = "SKIP"
-    skipButton.Font = Enum.Font.GothamBold
-    skipButton.TextSize = 14
-    skipButton.TextColor3 = BLUE_NEON_LIGHT
-    skipButton.ZIndex = 60
-    skipButton.Parent = intro
-    Instance.new("UICorner", skipButton).CornerRadius = UDim.new(0, 8)
-    local skipStroke = Instance.new("UIStroke", skipButton)
-    skipStroke.Color = BLUE_NEON_MID
-    skipStroke.Thickness = 1.5
-    skipButton.Activated:Connect(function() finishIntro(true) end)
-
-    task.spawn(function()
-        local w = os.clock()
-        while not __introSongReady and os.clock() - w < 3 do task.wait() end
-        pcall(function() if sound.SoundId ~= "" then sound:Play() end end)
-
-        TweenService:Create(topLine, TweenInfo.new(0.4), { Size = UDim2.new(0.46, 0, 0, 1) }):Play()
-        task.wait(0.3)
-        TweenService:Create(symbol, TweenInfo.new(0.3), { TextTransparency = 0 }):Play()
-        TweenService:Create(symbolScale, TweenInfo.new(0.3), { Scale = 1 }):Play()
-        task.wait(0.8)
-        TweenService:Create(symbol, TweenInfo.new(0.15), { TextTransparency = 1 }):Play()
-        task.wait(0.15)
-        TweenService:Create(noText, TweenInfo.new(0.2), { TextTransparency = 0 }):Play()
-        TweenService:Create(noScale, TweenInfo.new(0.2), { Scale = 1 }):Play()
-        task.wait(0.75)
-        TweenService:Create(noText, TweenInfo.new(0.15), { TextTransparency = 1 }):Play()
-        task.wait(0.15)
-        TweenService:Create(sure, TweenInfo.new(0.45), { TextTransparency = 0, Position = UDim2.new(0.5, 0, 0.46, 0) }):Play()
-        TweenService:Create(sureGlow, TweenInfo.new(0.45), { TextTransparency = 0.4, Position = UDim2.new(0.5, 0, 0.46, 0) }):Play()
-        TweenService:Create(sureScale, TweenInfo.new(0.45), { Scale = 1 }):Play()
-        TweenService:Create(under, TweenInfo.new(0.5), { Size = UDim2.new(0.54, 0, 0, 2) }):Play()
-        TweenService:Create(link, TweenInfo.new(0.4), { TextTransparency = 0, Position = UDim2.new(0.5, 0, 0.71, 0) }):Play()
-        task.wait(2.2)
-        finishIntro(false)
-    end)
-
-    local waitStart = os.clock()
-    while not introDone and os.clock() - waitStart < 7 do task.wait(0.05) end
-end
-
--- ===================== LOX DUELS MAIN HUB CONFIG =====================
-_G.LOXDuelsRunning = true
-local Players = game:GetService("Players")
-local LP = Players.LocalPlayer
-local CONFIG_FILE = "LOX_DUELS_" .. tostring(LP and LP.UserId or "0") .. ".json"
-
--- Blue Theme Palette for Main Hub
-local BLUE_ACCENT = Color3.fromRGB(0, 145, 255)
-local BLUE_LIGHT = Color3.fromRGB(100, 200, 255)
-local BLUE_DARK = Color3.fromRGB(8, 18, 38)
-
-_G.__PrimeVSAccent = BLUE_ACCENT
-currentColorTheme = "BLUE"
-selectedColor = BLUE_ACCENT
-ESP_BLUE = BLUE_LIGHT
-ENEMY_SPEED_COLOR = BLUE_LIGHT
-
-print("[LOX DUELS] Successfully Loaded! | Theme: Blue Only")
-local function safeCall(fn)
-    if type(fn) == "function" then
-        pcall(fn)
-    end
-end
-
-safeCall(_G.__PlusAntiPacketLagger)
-safeCall(_G.__PlusLoudPacketLagger)
